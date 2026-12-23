@@ -1,7 +1,7 @@
 import Dexie, { type Table } from 'dexie';
 import { DB_NAME, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME } from '../constants';
 import type {
-  Attachment, Connection, Folder, MessageNode, ModelCache, ModelProfile, Prompt, Reference, SecretRecord, Thread, Workspace,
+  Artifact, ArtifactVersion, Attachment, Connection, Folder, MessageNode, ModelCache, ModelProfile, Project, Prompt, Reference, SecretRecord, Thread, Workspace,
 } from '../../types';
 import { forgetAttachment, getCachedAttachment, rememberAttachment } from './attachmentCache';
 
@@ -16,6 +16,9 @@ export class FolioDB extends Dexie {
   prompts!: Table<Prompt, string>;
   workspaces!: Table<Workspace, string>;
   folders!: Table<Folder, string>;
+  projects!: Table<Project, string>;
+  artifacts!: Table<Artifact, string>;
+  artifactVersions!: Table<ArtifactVersion, string>;
   connections!: Table<Connection, string>;
   models!: Table<ModelProfile, string>;
   modelCache!: Table<ModelCache, string>;
@@ -57,6 +60,23 @@ export class FolioDB extends Dexie {
       }
       await tx.table('threads').toCollection().modify((thread: Thread) => { if (!thread.workspaceId) thread.workspaceId = DEFAULT_WORKSPACE_ID; });
     });
+    this.version(3).stores({
+      threads: 'id, updatedAt, pinned, archived, workspaceId, folderId, projectId',
+      nodes: 'id, threadId, parentId, createdAt',
+      attachments: 'id, createdAt',
+      references: 'id, threadId, projectId',
+      prompts: 'id, updatedAt',
+      connections: 'id',
+      models: 'key, connectionId',
+      modelCache: 'connectionId',
+      secrets: 'id',
+      kv: 'key',
+      workspaces: 'id, updatedAt',
+      folders: 'id, workspaceId, updatedAt',
+      projects: 'id, updatedAt',
+      artifacts: 'id, threadId, updatedAt',
+      artifactVersions: 'id, artifactId, createdAt',
+    });
   }
 }
 
@@ -69,6 +89,8 @@ export interface DatabaseSnapshot {
   prompts: Prompt[];
   workspaces: Workspace[];
   folders: Folder[];
+  projects: Project[];
+  artifacts: Artifact[];
   connections: Connection[];
   models: ModelProfile[];
   modelCache: ModelCache[];
@@ -76,11 +98,12 @@ export interface DatabaseSnapshot {
 
 export async function loadDatabaseSnapshot(): Promise<DatabaseSnapshot> {
   await db.open();
-  const [threads, nodes, references, prompts, connections, models, modelCache, workspaces, folders] = await Promise.all([
+  const [threads, nodes, references, prompts, connections, models, modelCache, workspaces, folders, projects, artifacts] = await Promise.all([
     db.threads.toArray(), db.nodes.toArray(), db.references.toArray(), db.prompts.toArray(),
     db.connections.toArray(), db.models.toArray(), db.modelCache.toArray(), db.workspaces.toArray(), db.folders.toArray(),
+    db.projects.toArray(), db.artifacts.toArray(),
   ]);
-  return { threads, nodes, references, prompts, connections, models, modelCache, workspaces, folders };
+  return { threads, nodes, references, prompts, connections, models, modelCache, workspaces, folders, projects, artifacts };
 }
 
 export async function saveThread(thread: Thread): Promise<void> {
@@ -117,6 +140,37 @@ export async function saveWorkspace(workspace: Workspace): Promise<void> {
 
 export async function saveFolder(folder: Folder): Promise<void> {
   await db.folders.put(folder);
+}
+
+export async function saveProject(project: Project): Promise<void> {
+  await db.projects.put(project);
+}
+
+export async function deleteProjectCascade(projectId: string): Promise<void> {
+  await db.transaction('rw', db.projects, db.threads, db.references, async () => {
+    await db.threads.where('projectId').equals(projectId).modify((thread: Thread) => { thread.projectId = null; });
+    await db.references.where('projectId').equals(projectId).delete();
+    await db.projects.delete(projectId);
+  });
+}
+
+export async function saveArtifact(artifact: Artifact): Promise<void> {
+  await db.artifacts.put(artifact);
+}
+
+export async function saveArtifactVersion(version: ArtifactVersion): Promise<void> {
+  await db.artifactVersions.put(version);
+}
+
+export async function getArtifactVersions(artifactId: string): Promise<ArtifactVersion[]> {
+  return db.artifactVersions.where('artifactId').equals(artifactId).sortBy('version');
+}
+
+export async function deleteArtifactCascade(artifactId: string): Promise<void> {
+  await db.transaction('rw', db.artifacts, db.artifactVersions, async () => {
+    await db.artifactVersions.where('artifactId').equals(artifactId).delete();
+    await db.artifacts.delete(artifactId);
+  });
 }
 
 export async function saveConnection(connection: Connection): Promise<void> {
@@ -184,11 +238,16 @@ export async function deleteAttachments(ids: string[]): Promise<void> {
 }
 
 export async function deleteThreadCascade(threadId: string): Promise<void> {
-  await db.transaction('rw', db.threads, db.nodes, db.references, db.attachments, async () => {
+  await db.transaction('rw', db.tables, async () => {
     const nodes = await db.nodes.where('threadId').equals(threadId).toArray();
     const refs = await db.references.where('threadId').equals(threadId).toArray();
+    const artifacts = await db.artifacts.where('threadId').equals(threadId).toArray();
     const candidateIds = Array.from(new Set(nodes.flatMap((node) => node.attachments)));
     await db.references.bulkDelete(refs.map((r) => r.id));
+    if (artifacts.length) {
+      await db.artifactVersions.where('artifactId').anyOf(artifacts.map((artifact) => artifact.id)).delete();
+      await db.artifacts.bulkDelete(artifacts.map((artifact) => artifact.id));
+    }
     await db.nodes.bulkDelete(nodes.map((n) => n.id));
     await db.threads.delete(threadId);
     const remainingNodes = await db.nodes.toArray();
@@ -207,7 +266,7 @@ export async function clearAllData(): Promise<void> {
   });
 }
 
-export async function replaceAllData(snapshot: Partial<DatabaseSnapshot> & { attachments?: Attachment[]; secrets?: StoredSecret[] }): Promise<void> {
+export async function replaceAllData(snapshot: Partial<DatabaseSnapshot> & { attachments?: Attachment[]; secrets?: StoredSecret[]; artifactVersions?: ArtifactVersion[] }): Promise<void> {
   await db.transaction('rw', db.tables, async () => {
     await Promise.all(db.tables.map((table) => table.clear()));
     if (snapshot.threads?.length) await db.threads.bulkPut(snapshot.threads);
@@ -216,6 +275,9 @@ export async function replaceAllData(snapshot: Partial<DatabaseSnapshot> & { att
     if (snapshot.prompts?.length) await db.prompts.bulkPut(snapshot.prompts);
     if (snapshot.workspaces?.length) await db.workspaces.bulkPut(snapshot.workspaces);
     if (snapshot.folders?.length) await db.folders.bulkPut(snapshot.folders);
+    if (snapshot.projects?.length) await db.projects.bulkPut(snapshot.projects);
+    if (snapshot.artifacts?.length) await db.artifacts.bulkPut(snapshot.artifacts);
+    if (snapshot.artifactVersions?.length) await db.artifactVersions.bulkPut(snapshot.artifactVersions);
     if (snapshot.connections?.length) await db.connections.bulkPut(snapshot.connections);
     if (snapshot.models?.length) await db.models.bulkPut(snapshot.models);
     if (snapshot.modelCache?.length) await db.modelCache.bulkPut(snapshot.modelCache);

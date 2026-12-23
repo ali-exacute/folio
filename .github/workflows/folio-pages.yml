@@ -1,0 +1,71 @@
+name: Deploy Folio to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'folio/**'
+      - '.github/workflows/folio-pages.yml'
+      - '.github/workflows/folio-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Use Node 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: folio/package-lock.json
+      - name: Install dependencies
+        working-directory: folio
+        run: npm ci
+      - name: Type-check, unit test, and build
+        working-directory: folio
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_GITHUB_BRANCH: ${{ github.ref_name }}
+        run: npm run check
+      - name: Install Chromium for Playwright
+        working-directory: folio
+        run: npx playwright install --with-deps chromium
+      - name: Run browser tests
+        working-directory: folio
+        run: npm run test:e2e
+      - name: Verify the production build under a repository subpath
+        working-directory: folio
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_GITHUB_BRANCH: ${{ github.ref_name }}
+        run: npm run test:subpath
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+      - name: Upload the static artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: folio/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

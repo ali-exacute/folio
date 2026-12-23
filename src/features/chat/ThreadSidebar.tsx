@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Copy, Folder as FolderIcon, FolderPlus, GitFork, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from 'lucide-react';
+import { motion, useReducedMotion } from 'motion/react';
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Copy, Folder as FolderIcon, FolderPlus, GitFork, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Share2, Trash2, X } from 'lucide-react';
 import { useApp } from '../../store/app';
 import { Modal } from '../../components/Modal';
 import { copyText } from '../../lib/ui/clipboard';
@@ -62,6 +63,13 @@ export function ThreadSidebar() {
   const updateFolder = useApp((state) => state.updateFolder);
   const deleteFolder = useApp((state) => state.deleteFolder);
   const moveThread = useApp((state) => state.moveThread);
+  const projects = useApp((state) => state.projects);
+  const activeProjectId = useApp((state) => state.activeProjectId);
+  const openProject = useApp((state) => state.openProject);
+  const createProject = useApp((state) => state.createProject);
+  const newTemporaryThread = useApp((state) => state.newTemporaryThread);
+  const moveThreadToProject = useApp((state) => state.moveThreadToProject);
+  const openShareDialog = useApp((state) => state.openShareDialog);
 
   const [search, setSearch] = useState('');
   const [showArchived, setShowArchived] = useState(false);
@@ -73,19 +81,33 @@ export function ThreadSidebar() {
   const [moveTarget, setMoveTarget] = useState<Thread | null>(null);
   const [moveWorkspaceId, setMoveWorkspaceId] = useState('');
   const [moveFolderId, setMoveFolderId] = useState('');
+  const reducedMotion = useReducedMotion();
+  const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 900px)');
+    const onChange = () => setIsMobile(media.matches);
+    onChange();
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
 
   const query = search.trim();
   const lowerQuery = query.toLowerCase();
   const activeWorkspaceKey = activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceKey) || workspaces[0] || null;
-  const workspaceThreads = useMemo(() => threads.filter((thread) => (thread.workspaceId || DEFAULT_WORKSPACE_ID) === activeWorkspaceKey), [threads, activeWorkspaceKey]);
+  const workspaceThreads = useMemo(() => threads.filter((thread) => !thread.temporary && (thread.workspaceId || DEFAULT_WORKSPACE_ID) === activeWorkspaceKey), [threads, activeWorkspaceKey]);
   const workspaceFolders = useMemo(() => folders.filter((folder) => folder.workspaceId === activeWorkspaceKey).sort((a, b) => a.createdAt - b.createdAt), [folders, activeWorkspaceKey]);
   const archivedCount = workspaceThreads.filter((thread) => thread.archived).length;
+  const projectById = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
+  const searchProjectMatches = useMemo(() => query ? projects.filter((project) => project.name.toLowerCase().includes(lowerQuery)) : [], [projects, query, lowerQuery]);
 
   const rows = useMemo(() => {
-    const list = workspaceThreads.filter((thread) => (showArchived ? true : !thread.archived));
+    const list = query ? threads.filter((thread) => !thread.temporary) : workspaceThreads.filter((thread) => (showArchived ? true : !thread.archived));
     const filtered = query ? list.filter((thread) => {
       if (thread.title.toLowerCase().includes(lowerQuery)) return true;
+      const project = thread.projectId ? projectById.get(thread.projectId) : null;
+      if (project?.name.toLowerCase().includes(lowerQuery)) return true;
       return Boolean(findMatchNode(nodes, thread.id, query));
     }) : list;
     return [...filtered].sort((a, b) => {
@@ -93,7 +115,7 @@ export function ThreadSidebar() {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
-  }, [workspaceThreads, nodes, query, lowerQuery, showArchived]);
+  }, [workspaceThreads, threads, nodes, query, lowerQuery, showArchived, projectById]);
 
   const openRow = async (thread: Thread) => {
     if (query) {
@@ -117,7 +139,7 @@ export function ThreadSidebar() {
 
   const pinned = rows.filter((thread) => thread.pinned && !thread.archived);
   const rest = rows.filter((thread) => !(thread.pinned && !thread.archived));
-  const groups: ThreadGroup[] = query ? [{ key: 'results', label: 'Results', items: rows }] : [
+  const groups: ThreadGroup[] = query ? [{ key: 'results', label: 'Thread results', items: rows }] : [
     ...(pinned.length ? [{ key: 'pinned', label: 'Pinned', items: pinned }] : []),
     ...workspaceFolders.map((folder) => ({ key: 'folder-' + folder.id, label: folder.name, folder, items: rest.filter((thread) => thread.folderId === folder.id) })),
     ...(() => {
@@ -170,6 +192,7 @@ export function ThreadSidebar() {
   const renderRow = (thread: Thread) => {
     const match = query ? findMatchNode(nodes, thread.id, query) : null;
     const model = thread.currentModelKey ? models[thread.currentModelKey] : undefined;
+    const project = thread.projectId ? projectById.get(thread.projectId) : null;
     const snippet = snippetFor(match, query);
     return (
       <div key={thread.id} className={'thread-row' + (thread.id === activeThreadId ? ' is-active' : '') + (thread.archived ? ' is-archived' : '')}>
@@ -178,7 +201,7 @@ export function ThreadSidebar() {
             {thread.pinned ? <Pin size={12} className="thread-pin" /> : null}
             <span className="thread-title">{thread.title}</span>
           </span>
-          <span className="thread-meta">{model ? model.modelId : 'No model'} · {formatRelative(thread.updatedAt)}</span>
+          <span className="thread-meta">{project ? project.name + ' · ' : ''}{model ? model.modelId : 'No model'} · {formatRelative(thread.updatedAt)}</span>
           {snippet ? <span className="thread-snippet">{snippet}</span> : null}
         </button>
         <DropdownMenu.Root>
@@ -196,11 +219,27 @@ export function ThreadSidebar() {
               <DropdownMenu.Item className="menu-item" onSelect={() => openMove(thread)}>
                 <FolderIcon size={15} /> Move to…
               </DropdownMenu.Item>
+              <DropdownMenu.Sub>
+                <DropdownMenu.SubTrigger className="menu-item"><FolderIcon size={15} /> Move to project</DropdownMenu.SubTrigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.SubContent className="menu-content" sideOffset={6}>
+                    <DropdownMenu.Item className="menu-item" onSelect={() => void moveThreadToProject(thread.id, null)}>{!thread.projectId ? <Check size={14} /> : null} No project</DropdownMenu.Item>
+                    {projects.map((item) => (
+                      <DropdownMenu.Item key={item.id} className="menu-item" onSelect={() => void moveThreadToProject(thread.id, item.id)}>
+                        {item.id === thread.projectId ? <Check size={14} /> : <span className="menu-spacer" />}<span className="workspace-option-name">{item.name}</span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.SubContent>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Sub>
               <DropdownMenu.Item className="menu-item" onSelect={() => void forkThread(thread.id)}>
                 <GitFork size={15} /> Fork from latest
               </DropdownMenu.Item>
               <DropdownMenu.Item className="menu-item" onSelect={() => void copyThread(thread)}>
                 <Copy size={15} /> Copy as Markdown
+              </DropdownMenu.Item>
+              <DropdownMenu.Item className="menu-item" onSelect={() => openShareDialog(thread.id)}>
+                <Share2 size={15} /> Share
               </DropdownMenu.Item>
               <DropdownMenu.Item className="menu-item" onSelect={() => void toggleArchive(thread.id)}>
                 {thread.archived ? <ArchiveRestore size={15} /> : <Archive size={15} />} {thread.archived ? 'Restore' : 'Archive'}
@@ -216,9 +255,25 @@ export function ThreadSidebar() {
     );
   };
 
+  const addProject = async () => {
+    await createProject({ name: 'New project' });
+    pushToast('Project created. Add instructions and sources.', 'success');
+  };
+
   return (
     <>
-      <aside className={'sidebar' + (sidebarOpen ? ' is-open' : '')} aria-label="Threads">
+      <motion.aside
+        className={'sidebar' + (sidebarOpen ? ' is-open' : '')}
+        aria-label="Threads"
+        initial={false}
+        animate={isMobile ? (reducedMotion ? { opacity: sidebarOpen ? 1 : 0 } : { x: sidebarOpen ? 0 : '-104%' }) : { x: 0, opacity: 1 }}
+        transition={isMobile && !reducedMotion ? { type: 'spring', bounce: 0, duration: 0.35 } : { duration: isMobile ? 0.12 : 0 }}
+        drag={isMobile && !reducedMotion && sidebarOpen ? 'x' : false}
+        dragConstraints={{ left: -320, right: 0 }}
+        dragElastic={0.08}
+        dragTransition={{ bounceStiffness: 500, bounceDamping: 35 }}
+        onDragEnd={(_event, info) => { if (isMobile && !reducedMotion && (info.offset.x < -80 || info.velocity.x < -500)) setSidebarOpen(false); }}
+      >
         <div className="sidebar-head">
           <div className="brand">Folio<span className="brand-dot">.</span></div>
           <button type="button" className="icon-btn sidebar-close" onClick={() => setSidebarOpen(false)} aria-label="Close threads"><X size={18} /></button>
@@ -250,14 +305,40 @@ export function ThreadSidebar() {
           </DropdownMenu.Root>
           <button type="button" className="icon-btn workspace-add-folder" onClick={openNewFolder} aria-label="New folder" title="New folder"><FolderPlus size={16} /></button>
         </div>
-        <button type="button" className="btn btn-primary new-thread-btn" onClick={newThread}><Plus size={16} /> New thread</button>
+        <div className="sidebar-projects">
+          <div className="sidebar-section-head"><h2>Projects</h2><button type="button" className="icon-btn" onClick={() => void addProject()} aria-label="New project" title="New project"><Plus size={15} /></button></div>
+          {projects.length ? <div className="project-nav-list">{projects.map((project) => {
+            const count = threads.filter((thread) => thread.projectId === project.id && !thread.temporary).length;
+            return <button key={project.id} type="button" className={'project-nav-row' + (activeProjectId === project.id ? ' is-active' : '')} onClick={() => openProject(project.id)} aria-current={activeProjectId === project.id ? 'page' : undefined}><span className="project-accent-dot" style={project.accent ? { background: project.accent } : undefined} /><span className="project-nav-name">{project.name}</span><span className="project-nav-count">{count}</span></button>;
+          })}</div> : <p className="sidebar-projects-empty">No projects yet.</p>}
+        </div>
+        <div className="new-thread-row">
+          <button type="button" className="btn btn-primary new-thread-btn" onClick={newThread}><Plus size={16} /> New thread</button>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <button type="button" className="icon-btn new-thread-more" aria-label="New thread options" title="New thread options"><ChevronDown size={15} /></button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content className="menu-content" align="start" sideOffset={4}>
+                <DropdownMenu.Item className="menu-item" onSelect={newThread}><Plus size={15} /> New thread</DropdownMenu.Item>
+                <DropdownMenu.Item className="menu-item" onSelect={() => void newTemporaryThread()}><X size={15} /> New temporary chat</DropdownMenu.Item>
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
         <div className="sidebar-search">
           <Search size={15} />
-          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search threads and messages" aria-label="Search threads and messages" />
+          <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search projects, threads…" aria-label="Search projects, threads, and messages" />
           {search ? <button type="button" onClick={() => setSearch('')} aria-label="Clear search"><X size={13} /></button> : null}
         </div>
         <div className="thread-list">
-          {visibleGroups.length === 0 ? (
+          {query && searchProjectMatches.length ? (
+            <section className="thread-group project-results">
+              <h2>Projects</h2>
+              {searchProjectMatches.map((project) => <button key={project.id} type="button" className="project-search-row" onClick={() => openProject(project.id)}><span className="project-accent-dot" style={project.accent ? { background: project.accent } : undefined} /><span className="project-nav-name">{project.name}</span><span className="project-nav-count">{threads.filter((thread) => thread.projectId === project.id && !thread.temporary).length}</span></button>)}
+            </section>
+          ) : null}
+          {visibleGroups.length === 0 && searchProjectMatches.length === 0 ? (
             <div className="sidebar-empty">
               {query ? <p>No threads match that search.</p> : <p>No threads yet. Start one with the button above.</p>}
             </div>
@@ -301,7 +382,7 @@ export function ThreadSidebar() {
           </button>
           <p>Local to this browser. No telemetry.</p>
         </div>
-      </aside>
+      </motion.aside>
       {sidebarOpen ? <button type="button" className="sidebar-scrim" aria-label="Close threads" onClick={() => setSidebarOpen(false)} /> : null}
       <Modal open={renameTarget !== null} onOpenChange={(open) => { if (!open) setRenameTarget(null); }} title="Rename thread" size="sm" footer={<div className="modal-actions-right"><button type="button" className="btn" onClick={() => setRenameTarget(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={!renameText.trim()} onClick={() => { if (renameTarget) { void renameThread(renameTarget.id, renameText); setRenameTarget(null); } }}>Rename</button></div>}>
         <label className="field"><span>Thread title</span><input autoFocus value={renameText} onChange={(event) => setRenameText(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameText.trim() && renameTarget) { event.preventDefault(); void renameThread(renameTarget.id, renameText); setRenameTarget(null); } }} /></label>

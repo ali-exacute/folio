@@ -4,16 +4,20 @@ import { applyUiToDocument, useApp } from './store/app';
 import { ThreadSidebar } from './features/chat/ThreadSidebar';
 import { Topbar } from './features/chat/Topbar';
 import { ChatView } from './features/chat/ChatView';
-import { Inspector } from './features/inspector/Inspector';
-import { ModelPickerDialog } from './features/connections/ModelPickerDialog';
-import { ConnectionDialog } from './features/connections/ConnectionDialog';
-import { WorkspaceDialog } from './features/workspaces/WorkspaceDialog';
-import { ShortcutsDialog } from './features/shortcuts/ShortcutsDialog';
 import { CopyFallbackDialog } from './components/CopyFallbackDialog';
 import { ToastViewport } from './components/ToastViewport';
+import { PwaNotice } from './components/PwaNotice';
 
 const SettingsView = lazy(() => import('./features/settings/SettingsView').then((module) => ({ default: module.SettingsView })));
 const CommandPalette = lazy(() => import('./features/palette/CommandPalette').then((module) => ({ default: module.CommandPalette })));
+const ArtifactPanel = lazy(() => import('./features/artifacts/ArtifactPanel').then((module) => ({ default: module.ArtifactPanel })));
+const Inspector = lazy(() => import('./features/inspector/Inspector').then((module) => ({ default: module.Inspector })));
+const ShareDialog = lazy(() => import('./features/share/ShareDialog').then((module) => ({ default: module.ShareDialog })));
+const ShareView = lazy(() => import('./features/share/ShareView').then((module) => ({ default: module.ShareView })));
+const ModelPickerDialog = lazy(() => import('./features/connections/ModelPickerDialog').then((module) => ({ default: module.ModelPickerDialog })));
+const ConnectionDialog = lazy(() => import('./features/connections/ConnectionDialog').then((module) => ({ default: module.ConnectionDialog })));
+const WorkspaceDialog = lazy(() => import('./features/workspaces/WorkspaceDialog').then((module) => ({ default: module.WorkspaceDialog })));
+const ShortcutsDialog = lazy(() => import('./features/shortcuts/ShortcutsDialog').then((module) => ({ default: module.ShortcutsDialog })));
 
 function StorageBanner() {
   const warning = useApp((state) => state.storageWarning);
@@ -25,16 +29,20 @@ function Workspace() {
   const activeThread = useApp((state) => state.activeThreadId ? state.threads.find((thread) => thread.id === state.activeThreadId) || null : null);
   const inspectorOpen = useApp((state) => state.inspectorOpen);
   const setInspectorOpen = useApp((state) => state.setInspectorOpen);
-  const showInspector = Boolean(activeThread && inspectorOpen);
+  const artifactPanelOpen = useApp((state) => state.artifactPanelOpen);
+  const closeArtifactPanel = useApp((state) => state.closeArtifactPanel);
+  const showArtifact = Boolean(activeThread && artifactPanelOpen);
+  const showInspector = Boolean(activeThread && inspectorOpen && !showArtifact);
+  const showRail = showArtifact || showInspector;
   return (
-    <div className={'workspace' + (showInspector ? '' : ' no-inspector')}>
+    <div className={'workspace' + (showRail ? '' : ' no-inspector')}>
       <ThreadSidebar />
       <div className="main-column">
         <Topbar />
         <ChatView />
       </div>
-      {showInspector ? <Inspector /> : null}
-      {showInspector ? <button type="button" className="inspector-scrim" aria-label="Close inspector" onClick={() => setInspectorOpen(false)} /> : null}
+      {showArtifact ? <Suspense fallback={null}><ArtifactPanel /></Suspense> : showInspector ? <Suspense fallback={null}><Inspector /></Suspense> : null}
+      {showRail ? <button type="button" className="inspector-scrim" aria-label="Close panel" onClick={() => { if (showArtifact) closeArtifactPanel(); else setInspectorOpen(false); }} /> : null}
     </div>
   );
 }
@@ -44,6 +52,7 @@ export default function App() {
   const view = useApp((state) => state.view);
   const paletteOpen = useApp((state) => state.paletteOpen);
   const activeThread = useApp((state) => state.activeThreadId ? state.threads.find((thread) => thread.id === state.activeThreadId) || null : null);
+  const shareDialogThreadId = useApp((state) => state.shareDialogThreadId);
 
   useEffect(() => {
     void useApp.getState().init();
@@ -91,15 +100,17 @@ export default function App() {
 
   return (
     <>
-      {view === 'settings' ? <Suspense fallback={<div className="splash"><div className="splash-brand">Folio<span>.</span></div><p>Opening settings…</p></div>}><SettingsView /></Suspense> : <Workspace />}
+      {view === 'settings' ? <Suspense fallback={<div className="splash"><div className="splash-brand">Folio<span>.</span></div><p>Opening settings…</p></div>}><SettingsView /></Suspense> : view === 'share' ? <Suspense fallback={<div className="splash"><div className="splash-brand">Folio<span>.</span></div><p>Opening shared snapshot…</p></div>}><ShareView /></Suspense> : <Workspace />}
       <StorageBanner />
-      <ModelPickerDialog />
-      <ConnectionDialog />
-      <WorkspaceDialog />
+      <Suspense fallback={null}><ModelPickerDialog /></Suspense>
+      <Suspense fallback={null}><ConnectionDialog /></Suspense>
+      <Suspense fallback={null}><WorkspaceDialog /></Suspense>
       {paletteOpen ? <Suspense fallback={null}><CommandPalette /></Suspense> : null}
-      <ShortcutsDialog />
+      {shareDialogThreadId ? <Suspense fallback={null}><ShareDialog /></Suspense> : null}
+      <Suspense fallback={null}><ShortcutsDialog /></Suspense>
       <CopyFallbackDialog />
       <ToastViewport />
+      <PwaNotice />
     </>
   );
 }

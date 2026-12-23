@@ -1,16 +1,16 @@
 import { create } from 'zustand';
 import type {
-  AppView, CompareView, Connection, GenerationSettings, MessageNode, ModelInfo, ModelProfile,
-  Folder, GitHubConfig, LoadedSkill, Prompt, Reference, SecretRecord, SkillDraft, Thread, UiSettings, Workspace,
+  AppView, Artifact, ArtifactKind, ArtifactOrigin, ArtifactVersion, CompareView, Connection, GenerationSettings, MessageNode, ModelInfo, ModelProfile,
+  Folder, GitHubConfig, LoadedSkill, Project, Prompt, Reference, SecretRecord, SharePayload, SkillDraft, Thread, UiSettings, Workspace,
 } from '../types';
 import { ACTIVE_WORKSPACE_KEY, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME, UI_KEY, defaultGeneration, defaultUiSettings } from '../lib/constants';
 import { modelProfileKey, uid } from '../lib/id';
 import { titleFromText } from '../lib/text';
 import {
-  clearAllData, db, deleteConnectionRow, deletePrompt as dbDeletePrompt, deleteReference as dbDeleteReference,
-  deleteThreadCascade, loadDatabaseSnapshot, saveConnection as dbSaveConnection, saveModelCache,
+  clearAllData, db, deleteArtifactCascade, deleteConnectionRow, deleteProjectCascade, deletePrompt as dbDeletePrompt, deleteReference as dbDeleteReference,
+  deleteThreadCascade, getArtifactVersions, loadDatabaseSnapshot, saveArtifact, saveArtifactVersion as dbSaveArtifactVersion, saveConnection as dbSaveConnection, saveModelCache,
   saveModelProfile, saveNode, saveNodes, savePrompt as dbSavePrompt, saveReference, saveThread,
-  saveWorkspace as dbSaveWorkspace, saveFolder as dbSaveFolder,
+  saveWorkspace as dbSaveWorkspace, saveFolder as dbSaveFolder, saveProject as dbSaveProject,
 } from '../lib/storage/db';
 import { clearSessionSecrets, loadAllSecrets, removeSecret, saveSecret, secretIsEmpty } from '../lib/storage/secrets';
 import { getAdapter } from '../lib/providers';
@@ -38,6 +38,7 @@ export function loadUiSettings(): UiSettings {
       textSize: parsed.textSize === 'large' ? 'large' : 'comfortable',
       sendOnEnter: typeof parsed.sendOnEnter === 'boolean' ? parsed.sendOnEnter : true,
       lastModelKey: typeof parsed.lastModelKey === 'string' ? parsed.lastModelKey : null,
+      reduceTransparency: typeof parsed.reduceTransparency === 'boolean' ? parsed.reduceTransparency : false,
     };
   } catch { return fallback; }
 }
@@ -53,6 +54,7 @@ export function applyUiToDocument(ui: UiSettings): void {
   const resolved = ui.theme === 'system' ? (prefersDark ? 'dark' : 'light') : ui.theme;
   document.documentElement.setAttribute('data-theme', resolved);
   document.documentElement.setAttribute('data-text-size', ui.textSize);
+  document.documentElement.setAttribute('data-transparency', ui.reduceTransparency ? 'reduce' : 'auto');
 }
 
 function storedActiveWorkspaceId(): string | null {
@@ -68,17 +70,23 @@ function rememberActiveWorkspace(workspaceId: string | null): void {
 
 function nextThreadForWorkspace(threads: Thread[], workspaceId: string): Thread | null {
   return threads
-    .filter((thread) => !thread.archived && (thread.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId)
+    .filter((thread) => !thread.temporary && !thread.archived && (thread.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId)
     .sort((a, b) => b.updatedAt - a.updatedAt)[0] || null;
 }
 
-type HashInfo = { kind: 'settings' } | { kind: 'thread'; id: string } | { kind: 'empty' } | { kind: 'none' };
+type HashInfo = { kind: 'settings' } | { kind: 'thread'; id: string } | { kind: 'project'; id: string } | { kind: 'share'; fragment: string } | { kind: 'empty' } | { kind: 'none' };
 
 function parseHash(): HashInfo {
   if (typeof window === 'undefined') return { kind: 'none' };
   const hash = window.location.hash || '';
   if (hash === '#/settings') return { kind: 'settings' };
   if (hash === '#/' || hash === '#/new') return { kind: 'empty' };
+  if (hash.startsWith('#/s/')) return { kind: 'share', fragment: hash };
+  const projectMatch = /^#\/p\/(.+)$/.exec(hash);
+  if (projectMatch) {
+    try { return { kind: 'project', id: decodeURIComponent(projectMatch[1]) }; }
+    catch { return { kind: 'none' }; }
+  }
   const match = /^#\/t\/(.+)$/.exec(hash);
   if (match) {
     try { return { kind: 'thread', id: decodeURIComponent(match[1]) }; }
@@ -102,6 +110,7 @@ let skillsLoadPromise: Promise<boolean> | null = null;
 const threadSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const nodeSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const modelLoadSeq = new Map<string, number>();
+const artifactVersionLoads = new Map<string, Promise<void>>();
 
 export function clearPersistenceTimers(): void {
   for (const timer of threadSaveTimers.values()) clearTimeout(timer);
@@ -125,23 +134,64 @@ async function persistNow(task: () => Promise<void>): Promise<boolean> {
 }
 
 function scheduleThreadSave(threadId: string, delay = 450): void {
+  const current = useApp.getState().threads.find((item) => item.id === threadId);
+  if (!current || current.temporary) return;
   const existing = threadSaveTimers.get(threadId);
   if (existing) clearTimeout(existing);
   threadSaveTimers.set(threadId, setTimeout(() => {
     threadSaveTimers.delete(threadId);
     const thread = useApp.getState().threads.find((item) => item.id === threadId);
-    if (thread) void persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) void persistNow(() => saveThread(thread));
   }, delay));
 }
 
 function scheduleNodeSave(nodeId: string, delay = 350): void {
+  const current = useApp.getState().nodes[nodeId];
+  const owner = current ? useApp.getState().threads.find((thread) => thread.id === current.threadId) : null;
+  if (!current || owner?.temporary) return;
   const existing = nodeSaveTimers.get(nodeId);
   if (existing) clearTimeout(existing);
   nodeSaveTimers.set(nodeId, setTimeout(() => {
     nodeSaveTimers.delete(nodeId);
     const node = useApp.getState().nodes[nodeId];
-    if (node) void persistNow(() => saveNode(node));
+    if (node && !useApp.getState().threads.find((thread) => thread.id === node.threadId)?.temporary) void persistNow(() => saveNode(node));
   }, delay));
+}
+
+function purgeTemporaryThreads(ids?: Set<string>): void {
+  const state = useApp.getState();
+  const targetIds = new Set(state.threads.filter((thread) => thread.temporary && (!ids || ids.has(thread.id))).map((thread) => thread.id));
+  if (!targetIds.size) return;
+  const removedArtifacts = state.artifacts.filter((artifact) => targetIds.has(artifact.threadId));
+  const removedArtifactIds = new Set(removedArtifacts.map((artifact) => artifact.id));
+  const artifactVersions = { ...state.artifactVersions };
+  for (const id of removedArtifactIds) delete artifactVersions[id];
+  useApp.setState({
+    threads: state.threads.filter((thread) => !targetIds.has(thread.id)),
+    nodes: Object.fromEntries(Object.entries(state.nodes).filter(([, node]) => !targetIds.has(node.threadId))),
+    references: state.references.filter((reference) => !reference.threadId || !targetIds.has(reference.threadId)),
+    artifacts: state.artifacts.filter((artifact) => !targetIds.has(artifact.threadId)),
+    artifactVersions,
+    activeThreadId: state.activeThreadId && targetIds.has(state.activeThreadId) ? null : state.activeThreadId,
+    activeArtifactId: removedArtifactIds.has(state.activeArtifactId || '') ? null : state.activeArtifactId,
+    artifactPanelOpen: removedArtifactIds.has(state.activeArtifactId || '') ? false : state.artifactPanelOpen,
+    pendingArtifactRevision: state.pendingArtifactRevision && targetIds.has(state.pendingArtifactRevision.threadId) ? null : state.pendingArtifactRevision,
+    compareView: state.compareView && targetIds.has(state.compareView.threadId) ? null : state.compareView,
+  });
+}
+
+function confirmDiscardTemporary(targetThreadId?: string | null): boolean {
+  const state = useApp.getState();
+  const active = state.activeThreadId ? state.threads.find((thread) => thread.id === state.activeThreadId) : null;
+  if (!active?.temporary || active.id === targetThreadId) return true;
+  const confirmed = typeof window === 'undefined' || typeof window.confirm !== 'function' ? true : window.confirm('This temporary chat is not saved. Discard it?');
+  if (confirmed) purgeTemporaryThreads();
+  return confirmed;
+}
+
+function isTemporaryThread(threadId: string | null | undefined): boolean {
+  if (!threadId) return false;
+  return Boolean(useApp.getState().threads.find((thread) => thread.id === threadId)?.temporary);
 }
 
 interface NormalizedSnapshot {
@@ -151,6 +201,8 @@ interface NormalizedSnapshot {
   prompts: Prompt[];
   workspaces: Workspace[];
   folders: Folder[];
+  projects: Project[];
+  artifacts: Artifact[];
   connections: Connection[];
   models: Record<string, ModelProfile>;
   modelCache: Record<string, ModelInfo[]>;
@@ -176,11 +228,16 @@ function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnaps
   const fallbackWorkspace = workspaces.find((workspace) => workspace.id === DEFAULT_WORKSPACE_ID) || workspaces[0];
   const folders = (snapshot.folders || []).filter((folder) => workspaceIds.has(folder.workspaceId));
   const folderById = new Map(folders.map((folder) => [folder.id, folder]));
-  const threads = snapshot.threads.map((thread) => {
+  const projects: Project[] = (snapshot.projects || []).map((project) => ({
+    ...project, instructions: project.instructions || '', defaultModelKey: project.defaultModelKey ?? null,
+  }));
+  const projectIds = new Set(projects.map((project) => project.id));
+  const threads = snapshot.threads.filter((thread) => !thread.temporary).map((thread) => {
     let normalized: Thread = thread.titleState === 'generating' ? { ...thread, titleState: 'failed' } : thread;
     const workspaceId = normalized.workspaceId && workspaceIds.has(normalized.workspaceId) ? normalized.workspaceId : fallbackWorkspace.id;
     const folderId = normalized.folderId && folderById.get(normalized.folderId)?.workspaceId === workspaceId ? normalized.folderId : null;
-    normalized = { ...normalized, workspaceId, folderId };
+    const projectId = normalized.projectId && projectIds.has(normalized.projectId) ? normalized.projectId : null;
+    normalized = { ...normalized, workspaceId, folderId, projectId, temporary: undefined };
     const threadNodes = Object.values(nodes).filter((node) => node.threadId === thread.id);
     if (threadNodes.length === 0) return { ...normalized, activeLeafId: null };
     const leafExists = thread.activeLeafId && nodes[thread.activeLeafId] && nodes[thread.activeLeafId].threadId === thread.id;
@@ -188,12 +245,22 @@ function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnaps
     const latest = [...threadNodes].sort((a, b) => b.createdAt - a.createdAt)[0];
     return { ...normalized, activeLeafId: latest ? latest.id : null };
   });
+  const threadIds = new Set(threads.map((thread) => thread.id));
+  const references: Reference[] = [];
+  for (const reference of snapshot.references) {
+    if (reference.threadId && threadIds.has(reference.threadId)) {
+      references.push({ ...reference, projectId: undefined });
+    } else if (reference.projectId && projectIds.has(reference.projectId)) {
+      references.push({ ...reference, threadId: undefined });
+    }
+  }
+  const artifacts: Artifact[] = (snapshot.artifacts || []).filter((artifact) => threadIds.has(artifact.threadId));
   const models: Record<string, ModelProfile> = {};
   for (const model of snapshot.models) models[model.key] = model;
   const modelCache: Record<string, ModelInfo[]> = {};
   for (const cache of snapshot.modelCache) modelCache[cache.connectionId] = cache.models;
   return {
-    data: { threads, nodes, references: snapshot.references, prompts: snapshot.prompts, workspaces, folders, connections: snapshot.connections, models, modelCache },
+    data: { threads, nodes, references, prompts: snapshot.prompts, workspaces, folders, projects, artifacts, connections: snapshot.connections, models, modelCache },
     repaired,
   };
 }
@@ -207,6 +274,27 @@ function makeThread(overrides: Partial<Thread> = {}, lastModelKey: string | null
   };
 }
 
+function artifactKindFor(language: string): ArtifactKind {
+  const value = language.toLowerCase();
+  if (value === 'html' || value === 'htm') return 'html';
+  if (value === 'svg') return 'svg';
+  if (value === 'md' || value === 'markdown') return 'markdown';
+  return 'code';
+}
+
+function defaultArtifactTitle(kind: ArtifactKind, language: string): string {
+  if (kind === 'html') return 'HTML artifact';
+  if (kind === 'svg') return 'SVG artifact';
+  if (kind === 'markdown') return 'Markdown document';
+  return (language || 'Code') + ' artifact';
+}
+
+function longestBacktickRun(text: string): number {
+  let max = 0;
+  for (const match of text.matchAll(/`+/g)) max = Math.max(max, match[0].length);
+  return max;
+}
+
 export interface AppState {
   ready: boolean;
   storageMode: 'idb' | 'memory';
@@ -217,6 +305,10 @@ export interface AppState {
   prompts: Prompt[];
   workspaces: Workspace[];
   folders: Folder[];
+  projects: Project[];
+  artifacts: Artifact[];
+  artifactVersions: Record<string, ArtifactVersion[]>;
+  artifactVersionsLoading: Record<string, boolean>;
   connections: Connection[];
   models: Record<string, ModelProfile>;
   modelCache: Record<string, ModelInfo[]>;
@@ -232,6 +324,12 @@ export interface AppState {
   skillsError: string | null;
   activeThreadId: string | null;
   activeWorkspaceId: string | null;
+  activeProjectId: string | null;
+  activeArtifactId: string | null;
+  artifactPanelOpen: boolean;
+  pendingArtifactRevision: { artifactId: string; threadId: string; since: number } | null;
+  shareDialogThreadId: string | null;
+  shareFragment: string | null;
   view: AppView;
   settingsSection: SettingsSection;
   compareMode: CompareMode;
@@ -249,6 +347,14 @@ export interface AppState {
   syncFromHash: () => void;
   openThread: (id: string) => void;
   newThread: () => void;
+  newTemporaryThread: () => Promise<void>;
+  openProject: (id: string) => void;
+  createProject: (initial?: Partial<Project>) => Promise<Project>;
+  updateProject: (projectId: string, patch: Partial<Project>) => Promise<void>;
+  deleteProject: (projectId: string) => Promise<void>;
+  moveThreadToProject: (threadId: string, projectId: string | null) => Promise<void>;
+  addProjectReference: (projectId: string, title: string, text: string) => Promise<Reference>;
+  saveMessageToProjectSource: (nodeId: string) => Promise<Reference | null>;
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
   setSettingsSection: (section: SettingsSection) => void;
@@ -311,6 +417,21 @@ export interface AppState {
   updateFolder: (folderId: string, patch: Partial<Folder>) => Promise<void>;
   deleteFolder: (folderId: string) => Promise<void>;
   moveThread: (threadId: string, workspaceId: string, folderId: string | null) => Promise<void>;
+  openArtifact: (artifactId: string) => void;
+  closeArtifactPanel: () => void;
+  createArtifactFromCode: (threadId: string, nodeId: string, language: string, content: string, title?: string) => Promise<Artifact | null>;
+  updateArtifactTitle: (artifactId: string, title: string) => Promise<void>;
+  ensureArtifactVersions: (artifactId: string) => Promise<void>;
+  saveArtifactContent: (artifactId: string, content: string, origin?: ArtifactOrigin) => Promise<ArtifactVersion | null>;
+  restoreArtifactVersion: (artifactId: string, versionId: string) => Promise<ArtifactVersion | null>;
+  deleteArtifact: (artifactId: string) => Promise<void>;
+  startArtifactRevision: (artifactId: string, instruction: string) => Promise<boolean>;
+  acceptArtifactRevision: (artifactId: string, content: string) => Promise<ArtifactVersion | null>;
+  dismissArtifactRevision: () => void;
+  openShareDialog: (threadId: string) => void;
+  closeShareDialog: () => void;
+  leaveShare: () => void;
+  saveSharedCopy: (payload: SharePayload) => Promise<string | null>;
   reloadFromStorage: () => Promise<void>;
   eraseEverything: () => Promise<void>;
 }
@@ -325,6 +446,10 @@ export const useApp = create<AppState>((set, get) => ({
   prompts: [],
   workspaces: [],
   folders: [],
+  projects: [],
+  artifacts: [],
+  artifactVersions: {},
+  artifactVersionsLoading: {},
   connections: [],
   models: {},
   modelCache: {},
@@ -340,6 +465,12 @@ export const useApp = create<AppState>((set, get) => ({
   skillsError: null,
   activeThreadId: null,
   activeWorkspaceId: null,
+  activeProjectId: null,
+  activeArtifactId: null,
+  artifactPanelOpen: false,
+  pendingArtifactRevision: null,
+  shareDialogThreadId: null,
+  shareFragment: null,
   view: 'workspace',
   settingsSection: 'connections',
   compareMode: { enabled: false, modelKeys: [] },
@@ -376,19 +507,29 @@ export const useApp = create<AppState>((set, get) => ({
           }
           const info = parseHash();
           let activeThreadId: string | null = null;
+          let activeProjectId: string | null = null;
+          let shareFragment: string | null = null;
           const storedWorkspaceId = storedActiveWorkspaceId();
           let activeWorkspaceId = storedWorkspaceId && data.workspaces.some((workspace) => workspace.id === storedWorkspaceId) ? storedWorkspaceId : data.workspaces[0]?.id || DEFAULT_WORKSPACE_ID;
           let view: AppView = 'workspace';
           if (info.kind === 'settings') {
             view = 'settings';
+          } else if (info.kind === 'share') {
+            view = 'share';
+            shareFragment = info.fragment;
+          } else if (info.kind === 'project') {
+            activeProjectId = data.projects.some((project) => project.id === info.id) ? info.id : null;
+            if (!activeProjectId) replaceHash('#/');
           } else if (info.kind === 'thread') {
             activeThreadId = data.threads.some((thread) => thread.id === info.id) ? info.id : null;
             const thread = activeThreadId ? data.threads.find((item) => item.id === activeThreadId) : null;
             if (thread?.workspaceId) activeWorkspaceId = thread.workspaceId;
+            activeProjectId = thread?.projectId ?? null;
           } else if (info.kind === 'empty') {
             activeThreadId = null;
           } else {
             activeThreadId = nextThreadForWorkspace(data.threads, activeWorkspaceId)?.id || null;
+            activeProjectId = activeThreadId ? data.threads.find((thread) => thread.id === activeThreadId)?.projectId ?? null : null;
             if (activeThreadId) replaceHash('#/t/' + activeThreadId);
           }
           rememberActiveWorkspace(activeWorkspaceId);
@@ -396,7 +537,7 @@ export const useApp = create<AppState>((set, get) => ({
             ready: true,
             storageMode: repairFailed ? 'memory' : 'idb',
             storageWarning: repairFailed ? 'Interrupted replies could not be saved back to storage. New changes will stay in memory only.' : null,
-            ...data, secrets, activeThreadId, activeWorkspaceId, view,
+            ...data, secrets, activeThreadId, activeWorkspaceId, activeProjectId, view, shareFragment,
           });
         } catch {
           set({
@@ -411,32 +552,135 @@ export const useApp = create<AppState>((set, get) => ({
 
   syncFromHash: () => {
     const info = parseHash();
-    if (info.kind === 'settings') { set({ view: 'settings' }); return; }
+    if (info.kind === 'settings') { set({ view: 'settings', shareFragment: null }); return; }
+    if (info.kind === 'share') { set({ view: 'share', shareFragment: info.fragment, sidebarOpen: false, paletteOpen: false }); return; }
+    if (info.kind === 'project') {
+      if (get().projects.some((project) => project.id === info.id)) {
+        set({ activeProjectId: info.id, activeThreadId: null, view: 'workspace', compareView: null, sidebarOpen: false, shareFragment: null });
+      } else { replaceHash('#/'); }
+      return;
+    }
     if (info.kind === 'thread') {
       const thread = get().threads.find((item) => item.id === info.id);
       if (thread) {
         const workspaceId = thread.workspaceId || DEFAULT_WORKSPACE_ID;
         rememberActiveWorkspace(workspaceId);
-        set({ activeThreadId: info.id, activeWorkspaceId: workspaceId, view: 'workspace', compareView: null, sidebarOpen: false });
+        set({ activeThreadId: info.id, activeWorkspaceId: workspaceId, activeProjectId: thread.projectId ?? null, view: 'workspace', compareView: null, sidebarOpen: false, shareFragment: null });
       }
       else { set({ activeThreadId: null, view: 'workspace' }); replaceHash('#/'); }
       return;
     }
-    if (info.kind === 'empty') set({ activeThreadId: null, view: 'workspace', compareView: null });
+    if (info.kind === 'empty') set({ activeThreadId: null, activeProjectId: null, view: 'workspace', compareView: null, shareFragment: null });
   },
 
   openThread: (id) => {
     const thread = get().threads.find((item) => item.id === id);
     if (!thread) return;
+    if (!confirmDiscardTemporary(id)) return;
     const activeWorkspaceId = thread.workspaceId || DEFAULT_WORKSPACE_ID;
     rememberActiveWorkspace(activeWorkspaceId);
-    set({ activeThreadId: id, activeWorkspaceId, view: 'workspace', compareView: null, sidebarOpen: false, paletteOpen: false });
+    set({ activeThreadId: id, activeWorkspaceId, activeProjectId: thread.projectId ?? null, view: 'workspace', compareView: null, sidebarOpen: false, paletteOpen: false, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
     writeHash('#/t/' + id);
   },
 
   newThread: () => {
-    set({ activeThreadId: null, view: 'workspace', compareView: null, sidebarOpen: false, compareMode: { enabled: false, modelKeys: [] } });
+    if (!confirmDiscardTemporary(null)) return;
+    const activeProjectId = get().activeProjectId;
+    if (activeProjectId && get().projects.some((project) => project.id === activeProjectId)) {
+      void get().createThread({ projectId: activeProjectId });
+      return;
+    }
+    set({ activeThreadId: null, activeProjectId: null, view: 'workspace', compareView: null, sidebarOpen: false, compareMode: { enabled: false, modelKeys: [] }, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
     writeHash('#/');
+  },
+
+  newTemporaryThread: async () => {
+    if (!confirmDiscardTemporary(null)) return;
+    await get().createThread({ temporary: true, projectId: null });
+  },
+
+  openProject: (id) => {
+    if (!get().projects.some((project) => project.id === id)) return;
+    if (!confirmDiscardTemporary(null)) return;
+    set({ activeProjectId: id, activeThreadId: null, view: 'workspace', compareView: null, sidebarOpen: false, paletteOpen: false, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
+    writeHash('#/p/' + id);
+  },
+
+  createProject: async (initial = {}) => {
+    const now = Date.now();
+    const project: Project = {
+      id: uid('p'), name: initial.name?.trim() || 'New project', accent: initial.accent || undefined,
+      instructions: initial.instructions || '', defaultModelKey: initial.defaultModelKey ?? null, createdAt: now, updatedAt: now,
+    };
+    set((state) => ({
+      projects: [...state.projects, project], activeProjectId: project.id, activeThreadId: null, view: 'workspace',
+      compareView: null, sidebarOpen: false, paletteOpen: false, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null,
+    }));
+    writeHash('#/p/' + project.id);
+    await persistNow(() => dbSaveProject(project));
+    return project;
+  },
+
+  updateProject: async (projectId, patch) => {
+    const current = get().projects.find((project) => project.id === projectId);
+    if (!current) return;
+    const next: Project = {
+      ...current, ...patch,
+      name: (patch.name ?? current.name).trim() || current.name || 'Project',
+      accent: patch.accent !== undefined ? patch.accent || undefined : current.accent,
+      instructions: patch.instructions ?? current.instructions,
+      defaultModelKey: patch.defaultModelKey !== undefined ? patch.defaultModelKey : current.defaultModelKey,
+      updatedAt: Date.now(),
+    };
+    set((state) => ({ projects: state.projects.map((project) => project.id === projectId ? next : project) }));
+    await persistNow(() => dbSaveProject(next));
+  },
+
+  deleteProject: async (projectId) => {
+    const state = get();
+    const project = state.projects.find((item) => item.id === projectId);
+    if (!project) return;
+    const threads = state.threads.map((thread) => thread.projectId === projectId ? { ...thread, projectId: null, updatedAt: Date.now() } : thread);
+    const references = state.references.filter((reference) => reference.projectId !== projectId);
+    const activeProjectId = state.activeProjectId === projectId ? null : state.activeProjectId;
+    set({ projects: state.projects.filter((item) => item.id !== projectId), threads, references, activeProjectId });
+    await persistNow(() => deleteProjectCascade(projectId));
+    if (state.activeProjectId === projectId && !state.activeThreadId) writeHash('#/');
+  },
+
+  moveThreadToProject: async (threadId, projectId) => {
+    const state = get();
+    const thread = state.threads.find((item) => item.id === threadId);
+    if (!thread || thread.temporary) return;
+    if (projectId && !state.projects.some((project) => project.id === projectId)) return;
+    const next: Thread = { ...thread, projectId, updatedAt: Date.now() };
+    set({ threads: state.threads.map((item) => item.id === threadId ? next : item), ...(state.activeThreadId === threadId ? { activeProjectId: projectId } : {}) });
+    await persistNow(() => saveThread(next));
+  },
+
+  addProjectReference: async (projectId, title, text) => {
+    const now = Date.now();
+    const reference: Reference = {
+      id: uid('r'), projectId, title: title.trim() || 'Project source', text, enabled: true, createdAt: now, updatedAt: now,
+    };
+    set((state) => ({ references: [...state.references, reference] }));
+    await persistNow(() => saveReference(reference));
+    return reference;
+  },
+
+  saveMessageToProjectSource: async (nodeId) => {
+    const state = get();
+    const node = state.nodes[nodeId];
+    if (!node || node.role !== 'assistant' || !node.text.trim()) return null;
+    const thread = state.threads.find((item) => item.id === node.threadId);
+    if (!thread?.projectId || !state.projects.some((project) => project.id === thread.projectId)) return null;
+    const now = Date.now();
+    const reference: Reference = {
+      id: uid('r'), projectId: thread.projectId, title: titleFromText(node.text).slice(0, 90) || 'Saved reply', text: node.text, enabled: true, createdAt: now, updatedAt: now,
+    };
+    set((current) => ({ references: [...current.references, reference] }));
+    await persistNow(() => saveReference(reference));
+    return reference;
   },
 
   openSettings: (section = 'connections') => {
@@ -446,8 +690,9 @@ export const useApp = create<AppState>((set, get) => ({
 
   closeSettings: () => {
     const id = get().activeThreadId;
+    const projectId = get().activeProjectId;
     set({ view: 'workspace' });
-    writeHash(id ? '#/t/' + id : '#/');
+    writeHash(id ? '#/t/' + id : projectId ? '#/p/' + projectId : '#/');
   },
 
   setSettingsSection: (section) => set({ settingsSection: section }),
@@ -509,7 +754,7 @@ export const useApp = create<AppState>((set, get) => ({
         await db.modelCache.delete(next.id);
       });
       for (const thread of threads) {
-        if (thread.currentModelKey === null) await persistNow(() => saveThread(thread));
+        if (thread.currentModelKey === null && !thread.temporary) await persistNow(() => saveThread(thread));
       }
     }
     const connections = existing ? get().connections.map((item) => item.id === next.id ? next : item) : [...get().connections, next];
@@ -528,7 +773,7 @@ export const useApp = create<AppState>((set, get) => ({
     await removeSecret(id);
     const removedKeys = new Set(Object.values(get().models).filter((model) => model.connectionId === id).map((model) => model.key));
     const threads = get().threads.map((thread) => thread.currentModelKey && removedKeys.has(thread.currentModelKey) ? { ...thread, currentModelKey: null } : thread);
-    for (const thread of threads) if (thread.currentModelKey === null) await persistNow(() => saveThread(thread));
+    for (const thread of threads) if (thread.currentModelKey === null && !thread.temporary) await persistNow(() => saveThread(thread));
     const models = Object.fromEntries(Object.entries(get().models).filter(([key]) => !removedKeys.has(key)));
     const modelCache = { ...get().modelCache };
     delete modelCache[id];
@@ -618,7 +863,7 @@ export const useApp = create<AppState>((set, get) => ({
       const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, currentModelKey: key, updatedAt: Date.now() } : thread);
       set({ threads });
       const thread = threads.find((item) => item.id === threadId);
-      if (thread) await persistNow(() => saveThread(thread));
+      if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
     }
   },
 
@@ -635,16 +880,22 @@ export const useApp = create<AppState>((set, get) => ({
     const workspace = (initial.workspaceId ? state.workspaces.find((item) => item.id === initial.workspaceId) : null)
       || state.workspaces.find((item) => item.id === state.activeWorkspaceId) || state.workspaces[0] || null;
     const workspaceId = workspace?.id || initial.workspaceId || DEFAULT_WORKSPACE_ID;
+    const temporary = Boolean(initial.temporary);
+    const requestedProjectId = temporary ? null : (initial.projectId !== undefined ? initial.projectId : state.activeProjectId);
+    const project = requestedProjectId ? state.projects.find((item) => item.id === requestedProjectId) || null : null;
+    const projectId = project?.id || null;
+    const projectModelKey = project?.defaultModelKey && state.models[project.defaultModelKey] ? project.defaultModelKey : null;
     const workspaceModelKey = workspace?.defaultModelKey && state.models[workspace.defaultModelKey] ? workspace.defaultModelKey : null;
-    const modelKey = initial.currentModelKey !== undefined ? initial.currentModelKey : (workspaceModelKey ?? state.ui.lastModelKey);
-    const thread = makeThread({ ...initial, workspaceId, folderId: initial.folderId ?? null }, modelKey);
+    const modelKey = initial.currentModelKey !== undefined ? initial.currentModelKey : (projectModelKey ?? workspaceModelKey ?? state.ui.lastModelKey);
+    const thread = makeThread({ ...initial, workspaceId, folderId: initial.folderId ?? null, projectId, temporary }, modelKey);
     rememberActiveWorkspace(workspaceId);
     set((state) => ({
-      threads: [thread, ...state.threads], activeThreadId: thread.id, activeWorkspaceId: workspaceId, view: 'workspace',
-      compareView: null, sidebarOpen: false,
+      threads: [thread, ...state.threads], activeThreadId: thread.id, activeWorkspaceId: workspaceId, activeProjectId: temporary ? null : projectId, view: 'workspace',
+      compareView: null, sidebarOpen: false, artifactPanelOpen: false, activeArtifactId: null, shareFragment: null,
     }));
-    await persistNow(() => saveThread(thread));
-    writeHash('#/t/' + thread.id);
+    if (!thread.temporary) await persistNow(() => saveThread(thread));
+    if (thread.temporary) replaceHash('#/');
+    else writeHash('#/t/' + thread.id);
     return thread;
   },
 
@@ -666,7 +917,7 @@ export const useApp = create<AppState>((set, get) => ({
       return updated;
     });
     set({ threads });
-    if (updated) await persistNow(() => saveThread(updated as Thread));
+    if (updated && !updated.temporary) await persistNow(() => saveThread(updated as Thread));
   },
 
   renameThread: async (threadId, title) => {
@@ -674,7 +925,7 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, title: clean, titleState: 'user' as const, updatedAt: Date.now() } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
   },
 
   beginTitleGeneration: async (threadId) => {
@@ -683,7 +934,7 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, titleState: 'generating' as const } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
     return true;
   },
 
@@ -695,7 +946,7 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, title: clean, titleState: 'model' as const } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
     return true;
   },
 
@@ -705,21 +956,21 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, titleState: 'failed' as const } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
   },
 
   togglePin: async (threadId) => {
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, pinned: !thread.pinned, updatedAt: Date.now() } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
   },
 
   toggleArchive: async (threadId) => {
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, archived: !thread.archived, updatedAt: Date.now() } : thread);
     set({ threads });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
     if (thread?.archived && get().activeThreadId === threadId) {
       const next = nextThreadForWorkspace(threads, thread.workspaceId || get().activeWorkspaceId || DEFAULT_WORKSPACE_ID);
       set({ activeThreadId: next?.id || null, view: 'workspace', compareView: null });
@@ -729,7 +980,10 @@ export const useApp = create<AppState>((set, get) => ({
 
   deleteThread: async (threadId) => {
     const wasActive = get().activeThreadId === threadId;
+    const target = get().threads.find((thread) => thread.id === threadId);
     const removedNodes = Object.values(get().nodes).filter((node) => node.threadId === threadId);
+    const removedArtifacts = get().artifacts.filter((artifact) => artifact.threadId === threadId);
+    const removedArtifactIds = new Set(removedArtifacts.map((artifact) => artifact.id));
     const threads = get().threads.filter((thread) => thread.id !== threadId);
     const nodes = Object.fromEntries(Object.entries(get().nodes).filter(([, node]) => node.threadId !== threadId));
     const references = get().references.filter((reference) => reference.threadId !== threadId);
@@ -739,12 +993,20 @@ export const useApp = create<AppState>((set, get) => ({
       const timer = nodeSaveTimers.get(node.id);
       if (timer) { clearTimeout(timer); nodeSaveTimers.delete(node.id); }
     }
-    set({ threads, nodes, references, compareView: get().compareView?.threadId === threadId ? null : get().compareView });
+    const artifactVersions = { ...get().artifactVersions };
+    for (const id of removedArtifactIds) delete artifactVersions[id];
+    set({
+      threads, nodes, references, artifacts: get().artifacts.filter((artifact) => artifact.threadId !== threadId),
+      artifactVersions, activeArtifactId: removedArtifactIds.has(get().activeArtifactId || '') ? null : get().activeArtifactId,
+      artifactPanelOpen: removedArtifactIds.has(get().activeArtifactId || '') ? false : get().artifactPanelOpen,
+      pendingArtifactRevision: get().pendingArtifactRevision?.threadId === threadId ? null : get().pendingArtifactRevision,
+      compareView: get().compareView?.threadId === threadId ? null : get().compareView,
+    });
     abortThreadRuns(threadId);
-    await persistNow(() => deleteThreadCascade(threadId));
+    if (!target?.temporary) await persistNow(() => deleteThreadCascade(threadId));
     if (wasActive) {
       const next = nextThreadForWorkspace(threads, get().activeWorkspaceId || DEFAULT_WORKSPACE_ID);
-      set({ activeThreadId: next?.id || null });
+      set({ activeThreadId: next?.id || null, activeProjectId: next?.projectId ?? null, artifactPanelOpen: false, activeArtifactId: null });
       writeHash(next ? '#/t/' + next.id : '#/');
     }
   },
@@ -752,6 +1014,7 @@ export const useApp = create<AppState>((set, get) => ({
   forkThread: async (threadId) => {
     const source = get().threads.find((thread) => thread.id === threadId);
     if (!source) return;
+    if (source.temporary) { get().pushToast('Temporary chats cannot be forked. Copy the messages you need instead.', 'error'); return; }
     const path = getPath(get().nodes, source.activeLeafId);
     const now = Date.now();
     const newThreadId = uid('t');
@@ -782,7 +1045,8 @@ export const useApp = create<AppState>((set, get) => ({
     rememberActiveWorkspace(activeWorkspaceId);
     set((state) => ({
       threads: [thread, ...state.threads], nodes: { ...state.nodes, ...Object.fromEntries(nodes.map((node) => [node.id, node])) },
-      references: [...state.references, ...refs], activeThreadId: newThreadId, activeWorkspaceId, view: 'workspace', compareView: null,
+      references: [...state.references, ...refs], activeThreadId: newThreadId, activeWorkspaceId, activeProjectId: thread.projectId ?? null,
+      view: 'workspace', compareView: null, artifactPanelOpen: false, activeArtifactId: null,
     }));
     await persistNow(async () => {
       await saveThread(thread);
@@ -796,7 +1060,7 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((thread) => thread.id === threadId ? { ...thread, activeLeafId: leafId } : thread);
     set({ threads, compareView: get().compareView?.threadId === threadId ? null : get().compareView });
     const thread = threads.find((item) => item.id === threadId);
-    if (thread) await persistNow(() => saveThread(thread));
+    if (thread && !thread.temporary) await persistNow(() => saveThread(thread));
   },
 
   switchSibling: async (nodeId, direction) => {
@@ -818,10 +1082,12 @@ export const useApp = create<AppState>((set, get) => ({
       threads,
       nodes: { ...state.nodes, ...Object.fromEntries(nodes.map((node) => [node.id, node])) },
     }));
-    await persistNow(async () => {
-      if (nodes.length) await saveNodes(nodes);
-      if (thread) await saveThread(thread);
-    });
+    if (!thread?.temporary) {
+      await persistNow(async () => {
+        if (nodes.length) await saveNodes(nodes);
+        if (thread) await saveThread(thread);
+      });
+    }
   },
 
   patchNode: (nodeId, patch) => {
@@ -836,7 +1102,7 @@ export const useApp = create<AppState>((set, get) => ({
     const timer = nodeSaveTimers.get(nodeId);
     if (timer) { clearTimeout(timer); nodeSaveTimers.delete(nodeId); }
     const node = get().nodes[nodeId];
-    if (node) await persistNow(() => saveNode(node));
+    if (node && !isTemporaryThread(node.threadId)) await persistNow(() => saveNode(node));
   },
 
   addReference: async (threadId, title, text) => {
@@ -845,7 +1111,7 @@ export const useApp = create<AppState>((set, get) => ({
       id: uid('r'), threadId, title: title.trim() || 'Reference', text, enabled: true, createdAt: now, updatedAt: now,
     };
     set((state) => ({ references: [...state.references, reference] }));
-    await persistNow(() => saveReference(reference));
+    if (!isTemporaryThread(threadId)) await persistNow(() => saveReference(reference));
     return reference;
   },
 
@@ -853,16 +1119,17 @@ export const useApp = create<AppState>((set, get) => ({
     let updated: Reference | undefined;
     const references = get().references.map((reference) => {
       if (reference.id !== id) return reference;
-      updated = { ...reference, ...patch, id: reference.id, threadId: reference.threadId, updatedAt: Date.now() };
+      updated = { ...reference, ...patch, id: reference.id, threadId: reference.threadId, projectId: reference.projectId, updatedAt: Date.now() };
       return updated;
     });
     set({ references });
-    if (updated) await persistNow(() => saveReference(updated as Reference));
+    if (updated && !isTemporaryThread(updated.threadId)) await persistNow(() => saveReference(updated as Reference));
   },
 
   deleteReference: async (id) => {
+    const target = get().references.find((reference) => reference.id === id);
     set((state) => ({ references: state.references.filter((reference) => reference.id !== id) }));
-    await persistNow(() => dbDeleteReference(id));
+    if (!isTemporaryThread(target?.threadId)) await persistNow(() => dbDeleteReference(id));
   },
 
   savePrompt: async (prompt) => {
@@ -953,7 +1220,7 @@ export const useApp = create<AppState>((set, get) => ({
     });
     if (changed.length) {
       set({ threads });
-      for (const thread of changed) await persistNow(() => saveThread(thread));
+      for (const thread of changed) if (!thread.temporary) await persistNow(() => saveThread(thread));
     }
     const changedWorkspaces: Workspace[] = [];
     const workspaces = get().workspaces.map((workspace) => {
@@ -977,17 +1244,19 @@ export const useApp = create<AppState>((set, get) => ({
     const threads = get().threads.map((item) => item.id === threadId ? { ...item, skillSlugs: next, updatedAt: Date.now() } : item);
     set({ threads });
     const updated = threads.find((item) => item.id === threadId);
-    if (updated) await persistNow(() => saveThread(updated));
+    if (updated && !updated.temporary) await persistNow(() => saveThread(updated));
   },
 
   selectWorkspace: (workspaceId) => {
     const state = get();
     if (!state.workspaces.some((workspace) => workspace.id === workspaceId)) return;
+    if (!confirmDiscardTemporary(null)) return;
     const next = nextThreadForWorkspace(state.threads, workspaceId);
     rememberActiveWorkspace(workspaceId);
     set({
-      activeWorkspaceId: workspaceId, activeThreadId: next?.id || null, view: 'workspace',
+      activeWorkspaceId: workspaceId, activeThreadId: next?.id || null, activeProjectId: next?.projectId ?? null, view: 'workspace',
       compareView: null, compareMode: { enabled: false, modelKeys: [] }, sidebarOpen: false, paletteOpen: false,
+      artifactPanelOpen: false, activeArtifactId: null, shareFragment: null,
     });
     writeHash(next ? '#/t/' + next.id : '#/');
   },
@@ -1025,10 +1294,12 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   deleteWorkspace: async (workspaceId) => {
-    const state = get();
+    let state = get();
     if (state.workspaces.length <= 1) return;
     const workspace = state.workspaces.find((item) => item.id === workspaceId);
     if (!workspace) return;
+    const temporaryIds = new Set(state.threads.filter((thread) => thread.temporary && (thread.workspaceId || DEFAULT_WORKSPACE_ID) === workspaceId).map((thread) => thread.id));
+    if (temporaryIds.size) { purgeTemporaryThreads(temporaryIds); state = get(); }
     const remaining = state.workspaces.filter((item) => item.id !== workspaceId);
     const target = remaining[0];
     const foldersToDelete = state.folders.filter((folder) => folder.workspaceId === workspaceId);
@@ -1096,7 +1367,7 @@ export const useApp = create<AppState>((set, get) => ({
   moveThread: async (threadId, workspaceId, folderId) => {
     const state = get();
     const thread = state.threads.find((item) => item.id === threadId);
-    if (!thread || !state.workspaces.some((workspace) => workspace.id === workspaceId)) return;
+    if (!thread || thread.temporary || !state.workspaces.some((workspace) => workspace.id === workspaceId)) return;
     const folder = folderId ? state.folders.find((item) => item.id === folderId && item.workspaceId === workspaceId) : null;
     const next: Thread = { ...thread, workspaceId, folderId: folder?.id || null, updatedAt: Date.now() };
     set({ threads: state.threads.map((item) => item.id === threadId ? next : item) });
@@ -1105,6 +1376,207 @@ export const useApp = create<AppState>((set, get) => ({
       set({ activeWorkspaceId: workspaceId });
     }
     await persistNow(() => saveThread(next));
+  },
+
+  openArtifact: (artifactId) => {
+    if (!get().artifacts.some((artifact) => artifact.id === artifactId)) return;
+    set({ activeArtifactId: artifactId, artifactPanelOpen: true, sidebarOpen: false, paletteOpen: false });
+  },
+
+  closeArtifactPanel: () => set({ artifactPanelOpen: false }),
+
+  createArtifactFromCode: async (threadId, nodeId, language, content, title) => {
+    const state = get();
+    const thread = state.threads.find((item) => item.id === threadId);
+    if (!thread) return null;
+    const cleanLanguage = language.trim().toLowerCase() || 'text';
+    const kind = artifactKindFor(cleanLanguage);
+    const now = Date.now();
+    const artifact: Artifact = {
+      id: uid('art'), threadId, sourceNodeId: nodeId, kind, language: cleanLanguage,
+      title: title?.trim() || defaultArtifactTitle(kind, cleanLanguage), createdAt: now, updatedAt: now,
+    };
+    const version: ArtifactVersion = { id: uid('av'), artifactId: artifact.id, version: 1, content, origin: 'created', createdAt: now };
+    set((current) => ({
+      artifacts: [...current.artifacts, artifact],
+      artifactVersions: { ...current.artifactVersions, [artifact.id]: [version] },
+      activeArtifactId: artifact.id, artifactPanelOpen: true, sidebarOpen: false,
+    }));
+    if (!thread.temporary) {
+      await persistNow(async () => {
+        await saveArtifact(artifact);
+        await dbSaveArtifactVersion(version);
+      });
+    }
+    return artifact;
+  },
+
+  updateArtifactTitle: async (artifactId, title) => {
+    const state = get();
+    const artifact = state.artifacts.find((item) => item.id === artifactId);
+    if (!artifact) return;
+    const next: Artifact = { ...artifact, title: title.trim().slice(0, 160) || artifact.title, updatedAt: Date.now() };
+    set((current) => ({ artifacts: current.artifacts.map((item) => item.id === artifactId ? next : item) }));
+    if (!isTemporaryThread(artifact.threadId)) await persistNow(() => saveArtifact(next));
+  },
+
+  ensureArtifactVersions: async (artifactId) => {
+    if (get().artifactVersions[artifactId]) return;
+    const existing = artifactVersionLoads.get(artifactId);
+    if (existing) return existing;
+    const load = (async () => {
+      set((state) => ({ artifactVersionsLoading: { ...state.artifactVersionsLoading, [artifactId]: true } }));
+      try {
+        const versions = await getArtifactVersions(artifactId);
+        set((state) => ({
+          artifactVersions: { ...state.artifactVersions, [artifactId]: versions },
+          artifactVersionsLoading: { ...state.artifactVersionsLoading, [artifactId]: false },
+        }));
+      } catch {
+        set((state) => ({
+          artifactVersions: { ...state.artifactVersions, [artifactId]: [] },
+          artifactVersionsLoading: { ...state.artifactVersionsLoading, [artifactId]: false },
+        }));
+      } finally {
+        artifactVersionLoads.delete(artifactId);
+      }
+    })();
+    artifactVersionLoads.set(artifactId, load);
+    return load;
+  },
+
+  saveArtifactContent: async (artifactId, content, origin = 'edited') => {
+    await get().ensureArtifactVersions(artifactId);
+    const state = get();
+    const artifact = state.artifacts.find((item) => item.id === artifactId);
+    if (!artifact) return null;
+    const versions = state.artifactVersions[artifactId] || [];
+    const version: ArtifactVersion = {
+      id: uid('av'), artifactId, version: Math.max(0, ...versions.map((item) => item.version)) + 1,
+      content, origin, createdAt: Date.now(),
+    };
+    const nextArtifact: Artifact = { ...artifact, updatedAt: version.createdAt };
+    set((current) => ({
+      artifacts: current.artifacts.map((item) => item.id === artifactId ? nextArtifact : item),
+      artifactVersions: { ...current.artifactVersions, [artifactId]: [...versions, version] },
+    }));
+    if (!isTemporaryThread(artifact.threadId)) {
+      await persistNow(async () => {
+        await dbSaveArtifactVersion(version);
+        await saveArtifact(nextArtifact);
+      });
+    }
+    return version;
+  },
+
+  restoreArtifactVersion: async (artifactId, versionId) => {
+    await get().ensureArtifactVersions(artifactId);
+    const version = (get().artifactVersions[artifactId] || []).find((item) => item.id === versionId);
+    if (!version) return null;
+    return get().saveArtifactContent(artifactId, version.content, 'restored');
+  },
+
+  deleteArtifact: async (artifactId) => {
+    const state = get();
+    const artifact = state.artifacts.find((item) => item.id === artifactId);
+    if (!artifact) return;
+    const versions = { ...state.artifactVersions };
+    delete versions[artifactId];
+    set({
+      artifacts: state.artifacts.filter((item) => item.id !== artifactId), artifactVersions: versions,
+      activeArtifactId: state.activeArtifactId === artifactId ? null : state.activeArtifactId,
+      artifactPanelOpen: state.activeArtifactId === artifactId ? false : state.artifactPanelOpen,
+      pendingArtifactRevision: state.pendingArtifactRevision?.artifactId === artifactId ? null : state.pendingArtifactRevision,
+    });
+    if (!isTemporaryThread(artifact.threadId)) await persistNow(() => deleteArtifactCascade(artifactId));
+  },
+
+  startArtifactRevision: async (artifactId, instruction) => {
+    await get().ensureArtifactVersions(artifactId);
+    const state = get();
+    const artifact = state.artifacts.find((item) => item.id === artifactId);
+    const thread = artifact ? state.threads.find((item) => item.id === artifact.threadId) : null;
+    const versions = state.artifactVersions[artifactId] || [];
+    const latest = [...versions].sort((a, b) => b.version - a.version)[0];
+    if (!artifact || !thread || !latest || !instruction.trim()) return false;
+    const fence = '`'.repeat(Math.max(3, longestBacktickRun(latest.content) + 1));
+    const safeLanguage = artifact.language.replace(/[^A-Za-z0-9+#._-]/g, '').slice(0, 40) || 'text';
+    const draft = fence + safeLanguage + '\n' + latest.content + '\n' + fence + '\n\n' + instruction.trim();
+    get().setDraft(thread.id, draft);
+    set({ pendingArtifactRevision: { artifactId, threadId: thread.id, since: Date.now() }, artifactPanelOpen: false });
+    return true;
+  },
+
+  acceptArtifactRevision: async (artifactId, content) => {
+    const version = await get().saveArtifactContent(artifactId, content, 'model');
+    set({ pendingArtifactRevision: null });
+    return version;
+  },
+
+  dismissArtifactRevision: () => set({ pendingArtifactRevision: null }),
+
+  openShareDialog: (threadId) => {
+    if (get().threads.some((thread) => thread.id === threadId)) set({ shareDialogThreadId: threadId, sidebarOpen: false, paletteOpen: false });
+  },
+
+  closeShareDialog: () => set({ shareDialogThreadId: null }),
+
+  leaveShare: () => {
+    set({ view: 'workspace', activeThreadId: null, activeProjectId: null, compareView: null, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null, sidebarOpen: false, paletteOpen: false });
+    replaceHash('#/');
+  },
+
+  saveSharedCopy: async (payload) => {
+    const state = get();
+    const workspaceId = state.activeWorkspaceId || state.workspaces[0]?.id || DEFAULT_WORKSPACE_ID;
+    const now = Date.now();
+    const threadId = uid('t');
+    const thread = makeThread({
+      id: threadId, title: (payload.title.trim() || 'Shared conversation').slice(0, 104) + ' (shared copy)',
+      workspaceId, folderId: null, projectId: null, titleState: 'user', createdAt: now, updatedAt: now,
+    }, null);
+    let parentId: string | null = null;
+    const nodes: MessageNode[] = payload.messages.map((message, index) => {
+      const node: MessageNode = {
+        id: uid('n'), threadId, parentId, role: message.role, text: message.text,
+        ...(message.reasoning ? { reasoning: message.reasoning } : {}), attachments: [], status: 'complete',
+        createdAt: now + index, updatedAt: now + index,
+        ...(message.modelId ? { model: { profileKey: '', connectionId: '', modelId: message.modelId, protocol: 'openai' as const, connectionName: 'Shared' } } : {}),
+      };
+      parentId = node.id;
+      return node;
+    });
+    const artifacts: Artifact[] = [];
+    const versions: ArtifactVersion[] = [];
+    const versionMap: Record<string, ArtifactVersion[]> = {};
+    for (const item of payload.artifacts || []) {
+      const artifact: Artifact = {
+        id: uid('art'), threadId, kind: item.kind, language: item.language, title: item.title || 'Shared artifact',
+        createdAt: now, updatedAt: now,
+      };
+      const version: ArtifactVersion = { id: uid('av'), artifactId: artifact.id, version: 1, content: item.content, origin: 'created', createdAt: now };
+      artifacts.push(artifact);
+      versions.push(version);
+      versionMap[artifact.id] = [version];
+    }
+    const activeLeafId = nodes[nodes.length - 1]?.id || null;
+    const savedThread: Thread = { ...thread, activeLeafId };
+    set({
+      threads: [savedThread, ...state.threads], nodes: { ...state.nodes, ...Object.fromEntries(nodes.map((node) => [node.id, node])) },
+      artifacts: [...state.artifacts, ...artifacts], artifactVersions: { ...state.artifactVersions, ...versionMap },
+      activeThreadId: threadId, activeWorkspaceId: workspaceId, activeProjectId: null, view: 'workspace',
+      compareView: null, shareFragment: null, sidebarOpen: false, artifactPanelOpen: false, activeArtifactId: null,
+    });
+    await persistNow(async () => {
+      await db.transaction('rw', db.threads, db.nodes, db.artifacts, db.artifactVersions, async () => {
+        await saveThread(savedThread);
+        if (nodes.length) await saveNodes(nodes);
+        for (const artifact of artifacts) await saveArtifact(artifact);
+        for (const version of versions) await dbSaveArtifactVersion(version);
+      });
+    });
+    replaceHash('#/t/' + threadId);
+    return threadId;
   },
 
   reloadFromStorage: async () => {
@@ -1123,7 +1595,9 @@ export const useApp = create<AppState>((set, get) => ({
       set({
         ...data, secrets, githubConfig, githubToken, skills: [], skillsLoaded: false, skillsLoading: false, skillsError: null,
         storageMode: 'idb', storageWarning: null, ready: true,
-        activeThreadId: candidate?.id || null, activeWorkspaceId, view: 'workspace', compareView: null,
+        activeThreadId: candidate?.id || null, activeWorkspaceId, activeProjectId: candidate?.projectId ?? null, view: 'workspace', compareView: null,
+        artifactVersions: {}, artifactVersionsLoading: {}, artifactPanelOpen: false, activeArtifactId: null,
+        pendingArtifactRevision: null, shareDialogThreadId: null, shareFragment: null,
         workspaceEditor: { open: false, workspaceId: null },
         modelLoading: {}, modelErrors: {}, toasts: [],
       });
@@ -1140,8 +1614,10 @@ export const useApp = create<AppState>((set, get) => ({
     const defaultWorkspace: Workspace = { id: DEFAULT_WORKSPACE_ID, name: DEFAULT_WORKSPACE_NAME, instructions: '', defaultModelKey: null, skillSlugs: [], createdAt: now, updatedAt: now };
     set({
       threads: [], nodes: {}, references: [], prompts: [], workspaces: [defaultWorkspace], folders: [],
+      projects: [], artifacts: [], artifactVersions: {}, artifactVersionsLoading: {},
       connections: [], models: {}, modelCache: {},
-      modelLoading: {}, modelErrors: {}, secrets: {}, ui, activeThreadId: null, activeWorkspaceId: DEFAULT_WORKSPACE_ID, view: 'workspace',
+      modelLoading: {}, modelErrors: {}, secrets: {}, ui, activeThreadId: null, activeWorkspaceId: DEFAULT_WORKSPACE_ID, activeProjectId: null, view: 'workspace',
+      artifactPanelOpen: false, activeArtifactId: null, pendingArtifactRevision: null, shareDialogThreadId: null, shareFragment: null,
       githubConfig: defaultGitHubConfig(), githubToken: '', skills: [], skillsLoaded: false, skillsLoading: false, skillsError: null,
       compareMode: { enabled: false, modelKeys: [] }, compareView: null, inspectorOpen: true,
       sidebarOpen: false, modelPickerOpen: false, connectionEditor: { open: false, connectionId: null },
@@ -1151,6 +1627,12 @@ export const useApp = create<AppState>((set, get) => ({
     abortAllRuns();
     let clearFailed = false;
     try { await clearAllData(); } catch { clearFailed = true; }
+    try {
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.filter((key) => key.startsWith('folio-shell-')).map((key) => caches.delete(key)));
+      }
+    } catch { /* cache cleanup is best effort */ }
     clearSessionSecrets();
     clearGitHubConfig();
     await clearStoredGitHubToken();

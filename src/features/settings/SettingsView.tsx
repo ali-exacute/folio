@@ -1,10 +1,12 @@
-import { ArrowLeft, ChevronRight, Database, FileText, Info, Keyboard, Monitor, Moon, Palette, Plus, RefreshCw, Settings2, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Database, Download, FileText, Info, Keyboard, Monitor, Moon, Palette, Plus, RefreshCw, Settings2, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { useState } from 'react';
 import { useApp, type SettingsSection } from '../../store/app';
 import { BackupPanel } from '../backup/BackupPanel';
 import { PromptLibrary } from '../prompts/PromptLibrary';
 import { SkillsPanel } from '../skills/SkillsPanel';
 import { APP_VERSION, PROTOCOL_LABELS } from '../../lib/constants';
 import { formatCount } from '../../lib/format';
+import { promptInstall, usePwaState } from '../../lib/pwa';
 
 const NAV: Array<{ id: SettingsSection; label: string; icon: typeof Settings2 }> = [
   { id: 'connections', label: 'Connections', icon: Settings2 },
@@ -82,7 +84,7 @@ function AppearancePanel() {
     <>
       <section className="settings-section">
         <h2>Appearance</h2>
-        <p className="settings-lead">The interface uses a local editorial type system and two themes. No font or asset comes from a CDN.</p>
+        <p className="settings-lead">System typography, a calm canvas, and translucent structural layers. No font or asset comes from a CDN.</p>
         <h3>Theme</h3>
         <div className="choice-grid" role="group" aria-label="Theme">
           {[
@@ -106,6 +108,10 @@ function AppearancePanel() {
         <h3>Composer</h3>
         <label className="checkbox-row"><input type="checkbox" checked={ui.sendOnEnter} onChange={(event) => updateUi({ sendOnEnter: event.target.checked })} /><span><strong>Enter sends</strong><small>When off, Enter adds a line and Ctrl/Cmd + Enter sends. Shift + Enter always adds a line.</small></span></label>
       </section>
+      <section className="settings-section">
+        <h3>Transparency</h3>
+        <label className="checkbox-row"><input type="checkbox" checked={ui.reduceTransparency} onChange={(event) => updateUi({ reduceTransparency: event.target.checked })} /><span><strong>Reduce transparency</strong><small>Use solid surfaces instead of blurred glass. Folio also honors the system reduced-transparency preference automatically.</small></span></label>
+      </section>
     </>
   );
 }
@@ -123,16 +129,32 @@ function ShortcutsPanel() {
 }
 
 function AboutPanel() {
+  const pwa = usePwaState();
+  const [showInstallHelp, setShowInstallHelp] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const install = async () => {
+    if (!pwa.installAvailable) { setShowInstallHelp(true); return; }
+    setInstalling(true);
+    try {
+      const accepted = await promptInstall();
+      if (!accepted) setShowInstallHelp(true);
+    } finally { setInstalling(false); }
+  };
   return (
     <section className="settings-section about-panel">
       <div className="about-brand">Folio<span>.</span></div>
       <h2>A quiet AI workspace for your own models.</h2>
       <p className="settings-lead">Version {APP_VERSION}. Static files, a browser, and the endpoint you choose. No accounts, analytics, trackers, remote fonts, or bundled API keys.</p>
+      <div className="install-card">
+        <div><h3>Install app</h3><p>Install Folio for a standalone window and offline app shell. Stored chats remain in this browser.</p></div>
+        <button type="button" className="btn btn-primary" onClick={() => void install()} disabled={pwa.installed || installing}><Download size={15} /> {pwa.installed ? 'Installed' : installing ? 'Opening installer…' : 'Install app'}</button>
+        {showInstallHelp && !pwa.installed ? <p className="field-hint install-help">If your browser does not show an install prompt, open its menu and choose <strong>Install app</strong>, <strong>Install Folio</strong>, or <strong>Add to Home Screen</strong>. On iPhone or iPad, use Share → Add to Home Screen.</p> : null}
+      </div>
       <div className="about-grid">
-        <div><h3>Where your data lives</h3><p>Threads, references, prompts, workspaces, folders, attachments, and connection settings are stored in this browser's IndexedDB. Non-secret appearance and repository preferences use localStorage. Keys stay in the tab unless you explicitly remember them. Skills live in your GitHub repository; the GitHub token is never included in a backup.</p></div>
-        <div><h3>What leaves the browser</h3><p>When you send a message or generate a title, Folio calls the configured model API with your prompt, the active branch, enabled references, active skills, and attached images. If you configure Skills, it also calls GitHub's API. No other network request is made at runtime.</p></div>
+        <div><h3>Where your data lives</h3><p>Threads, projects, artifacts and their versions, references, prompts, workspaces, folders, attachments, and connection settings are stored in this browser's IndexedDB. Non-secret appearance and repository preferences use localStorage. Keys stay in the tab unless you explicitly remember them. Skills live in your GitHub repository; the GitHub token is never included in a backup.</p></div>
+        <div><h3>What leaves the browser</h3><p>When you send a message or generate a title, Folio calls the configured model API with your prompt, the active branch, composed instructions and enabled references, active skills, and attached images. If you configure Skills, it also calls GitHub's API. Share snapshots are packed into the link fragment and never uploaded. No other network request is made at runtime.</p></div>
         <div><h3>What a static site cannot do</h3><p>It cannot hide an API key from someone with access to this browser, fix a provider's CORS policy, or run a proxy. Use scoped keys, a CORS-enabled gateway, and sensible workplace data rules.</p></div>
-        <div><h3>What Folio is not</h3><p>No agents, tool calling, web search, code execution, cloud sync, or OCR. Skills are instructions only; their scripts are not run. It is a careful chat and reading workspace, not an autonomous system.</p></div>
+        <div><h3>What Folio is not</h3><p>No agents, tool calling, web search, code execution, cloud sync, or OCR. Skills are instructions only; their scripts are not run. Artifact previews are static and cannot execute scripts or fetch remote assets. It is a careful chat and reading workspace, not an autonomous system.</p></div>
       </div>
     </section>
   );

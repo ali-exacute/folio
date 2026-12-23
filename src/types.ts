@@ -114,6 +114,19 @@ export interface Thread {
   skillSlugs?: string[];
   workspaceId?: string;
   folderId?: string | null;
+  projectId?: string | null;
+  /** Memory-only: never written to IndexedDB, backups, search, or artifacts. */
+  temporary?: boolean;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  accent?: string;
+  instructions: string;
+  defaultModelKey: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface Workspace {
@@ -136,12 +149,59 @@ export interface Folder {
 
 export interface Reference {
   id: string;
-  threadId: string;
+  threadId?: string;
+  projectId?: string;
   title: string;
   text: string;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export type ArtifactKind = 'html' | 'svg' | 'markdown' | 'code';
+export type ArtifactOrigin = 'created' | 'edited' | 'restored' | 'model';
+
+export interface Artifact {
+  id: string;
+  threadId: string;
+  sourceNodeId?: string;
+  kind: ArtifactKind;
+  language: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ArtifactVersion {
+  id: string;
+  artifactId: string;
+  version: number;
+  content: string;
+  origin: ArtifactOrigin;
+  createdAt: number;
+}
+
+export interface ShareMessage {
+  role: MessageRole;
+  text: string;
+  modelId?: string;
+  reasoning?: string;
+  attachmentsOmitted?: boolean;
+}
+
+export interface ShareArtifact {
+  kind: ArtifactKind;
+  language: string;
+  title: string;
+  content: string;
+}
+
+export interface SharePayload {
+  v: 1;
+  title: string;
+  createdAt: string;
+  messages: ShareMessage[];
+  artifacts?: ShareArtifact[];
 }
 
 export interface Prompt {
@@ -207,6 +267,7 @@ export interface UiSettings {
   textSize: 'comfortable' | 'large';
   sendOnEnter: boolean;
   lastModelKey: string | null;
+  reduceTransparency: boolean;
 }
 
 export interface CompareView {
@@ -215,7 +276,7 @@ export interface CompareView {
   groupId: string;
 }
 
-export type AppView = 'workspace' | 'settings';
+export type AppView = 'workspace' | 'settings' | 'share';
 
 export interface BackupFile {
   app: 'folio';
@@ -224,9 +285,12 @@ export interface BackupFile {
   threads: Thread[];
   nodes: MessageNode[];
   references: Reference[];
+  projects?: Project[];
   prompts: Prompt[];
   connections: Connection[];
   models: ModelProfile[];
   attachments?: Array<Attachment & { dataBase64?: string }>;
   secrets?: Record<string, SecretRecord>;
+  artifacts?: Artifact[];
+  artifactVersions?: ArtifactVersion[];
 }

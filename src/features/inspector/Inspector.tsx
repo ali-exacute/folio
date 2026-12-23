@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
+import { motion, useReducedMotion } from 'motion/react';
 import { AlertTriangle, Copy, Pencil, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { useApp } from '../../store/app';
 import { Modal } from '../../components/Modal';
@@ -8,7 +9,7 @@ import { copyText } from '../../lib/ui/clipboard';
 import { estimateContext, costOf } from '../../lib/tokens';
 import { getPath } from '../../lib/chat/tree';
 import { previewRequest, type RequestPreview } from '../../lib/chat/runtime';
-import { composeBaseInstructions, resolveThreadSkills } from '../../lib/chat/request';
+import { composeThreadContext, resolveThreadSkills } from '../../lib/chat/request';
 import { formatCost, formatCount } from '../../lib/format';
 import { resolvedReasoningEffort } from '../../lib/constants';
 import type { Reference } from '../../types';
@@ -36,6 +37,8 @@ export function Inspector() {
   const skillsLoaded = useApp((state) => state.skillsLoaded);
   const loadSkills = useApp((state) => state.loadSkills);
   const workspaces = useApp((state) => state.workspaces);
+  const projects = useApp((state) => state.projects);
+  const openProject = useApp((state) => state.openProject);
   const setInspectorOpen = useApp((state) => state.setInspectorOpen);
   const setSystemPrompt = useApp((state) => state.setSystemPrompt);
   const updateGeneration = useApp((state) => state.updateGeneration);
@@ -52,10 +55,23 @@ export function Inspector() {
   const [refText, setRefText] = useState('');
   const [preview, setPreview] = useState<RequestPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const reducedMotion = useReducedMotion();
+  const [isSheet, setIsSheet] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 1180px)').matches);
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 1180px)');
+    const onChange = () => setIsSheet(media.matches);
+    onChange();
+    media.addEventListener?.('change', onChange);
+    return () => media.removeEventListener?.('change', onChange);
+  }, []);
 
   const lastModelKey = useApp((state) => state.ui.lastModelKey);
   const threadRefs = useMemo(() => thread ? references.filter((reference) => reference.threadId === thread.id) : [], [references, thread]);
+  const projectRefs = useMemo(() => thread?.projectId ? references.filter((reference) => reference.projectId === thread.projectId) : [], [references, thread]);
+  const effectiveRefs = useMemo(() => [...projectRefs, ...threadRefs.filter((reference) => !projectRefs.some((item) => item.id === reference.id))], [projectRefs, threadRefs]);
   const workspace = thread ? workspaces.find((item) => item.id === (thread.workspaceId || workspaces[0]?.id)) || workspaces[0] || null : null;
+  const project = thread?.projectId ? projects.find((item) => item.id === thread.projectId) || null : null;
   const activeSkills = useMemo(() => thread ? resolveThreadSkills(thread, skills, workspace).skills : [], [thread, skills, workspace]);
   const workspaceSkillSlugs = workspace?.skillSlugs || [];
   const threadSkillSlugs = thread?.skillSlugs || [];
@@ -66,8 +82,9 @@ export function Inspector() {
   const connection = profile ? connections.find((item) => item.id === profile.connectionId) : undefined;
   const estimate = useMemo(() => {
     if (!thread) return null;
-    return estimateContext({ systemPrompt: composeBaseInstructions(thread, activeSkills, workspace), references: threadRefs, path, profile, settings: thread.generation });
-  }, [thread, threadRefs, activeSkills, workspace, path, profile]);
+    const context = composeThreadContext({ thread, references, skills: activeSkills, workspace, project });
+    return estimateContext({ systemPrompt: context.instructions, references: context.references, path, profile, settings: thread.generation });
+  }, [thread, references, activeSkills, workspace, project, path, profile]);
 
   useEffect(() => { setPreview(null); }, [thread?.id, thread?.activeLeafId, modelKey]);
   useEffect(() => { if ((thread?.skillSlugs?.length || workspace?.skillSlugs?.length) && !skillsLoaded) void loadSkills(); }, [thread?.id, thread?.skillSlugs?.length, workspace?.id, workspace?.skillSlugs?.length, skillsLoaded, loadSkills]);
@@ -104,12 +121,20 @@ export function Inspector() {
   const setTri = (key: 'vision' | 'reasoning', value: string) => { if (modelKey) void updateModelProfile(modelKey, { [key]: value === 'yes' ? true : value === 'no' ? false : undefined }); };
 
   return (
-    <aside className="inspector" aria-label="Inspector">
+    <motion.aside
+      className="inspector"
+      aria-label="Inspector"
+      initial={isSheet ? (reducedMotion ? { opacity: 0 } : { x: 40, opacity: 0 }) : false}
+      animate={isSheet && reducedMotion ? { opacity: 1 } : { x: 0, opacity: 1 }}
+      transition={isSheet && !reducedMotion ? { type: 'spring', bounce: 0, duration: 0.35 } : { duration: isSheet ? 0.12 : 0 }}
+      drag={isSheet && !reducedMotion ? 'x' : false}
+      dragConstraints={{ left: 0, right: 0 }}
+      dragElastic={0.08}
+      dragTransition={{ bounceStiffness: 500, bounceDamping: 35 }}
+      onDragEnd={(_event, info) => { if (isSheet && !reducedMotion && (info.offset.x > 90 || info.velocity.x > 500)) setInspectorOpen(false); }}
+    >
       <div className="inspector-head">
-        <div>
-          <span className="inspector-kicker">Thread controls</span>
-          <h2>Inspector</h2>
-        </div>
+        <div><h2>Inspector</h2>{project ? <button type="button" className="project-link" onClick={() => openProject(project.id)}>{project.name}</button> : null}</div>
         <button type="button" className="icon-btn" onClick={() => setInspectorOpen(false)} aria-label="Close inspector"><X size={18} /></button>
       </div>
       <Tabs.Root defaultValue="context" className="inspector-tabs">
@@ -123,21 +148,21 @@ export function Inspector() {
           <section className="inspector-section">
             <label className="inspector-label" htmlFor="systemPrompt">Instructions</label>
             <textarea id="systemPrompt" className="inspector-textarea" rows={5} value={thread.systemPrompt} onChange={(event) => setSystemPrompt(thread.id, event.target.value)} placeholder="Optional. Sent before every reply in this thread." />
-            <p className="field-hint">Per-thread. Saved automatically. Workspace instructions are included first.</p>
+            <p className="field-hint">Per-thread. Saved automatically. Workspace{project ? ' and project' : ''} instructions are included first, so this text is the most specific layer.</p>
           </section>
 
           <section className="inspector-section">
             <div className="inspector-section-head">
-              <div><h3>References</h3><p>Pasted documents included while enabled.</p></div>
+              <div><h3>References</h3><p>Project sources are followed by thread references. Enabled entries are included in that order.</p></div>
               <button type="button" className="btn btn-small" onClick={openNewRef}><Plus size={14} /> Add</button>
             </div>
-            {threadRefs.length === 0 ? <p className="muted-line">No references yet. Paste a document into a reference and ask questions without re-pasting it.</p> : (
+            {effectiveRefs.length === 0 ? <p className="muted-line">No references yet. Paste a document into a reference and ask questions without re-pasting it.</p> : (
               <div className="ref-list">
-                {threadRefs.map((reference) => (
+                {effectiveRefs.map((reference) => (
                   <div key={reference.id} className={'ref-row' + (reference.enabled ? '' : ' is-off')}>
                     <label className="ref-check"><input type="checkbox" checked={reference.enabled} onChange={(event) => void updateReference(reference.id, { enabled: event.target.checked })} aria-label={'Include ' + reference.title} /></label>
                     <button type="button" className="ref-main" onClick={() => openEditRef(reference)}>
-                      <span className="ref-title">{reference.title}</span>
+                      <span className="ref-title">{reference.title}<span className="scope-label">{reference.projectId ? 'Project' : 'Thread'}</span></span>
                       <span className="ref-preview">{reference.text.replace(/\s+/g, ' ').slice(0, 110)}</span>
                     </button>
                     <button type="button" className="icon-btn" onClick={() => openEditRef(reference)} aria-label={'Edit ' + reference.title}><Pencil size={14} /></button>
@@ -258,6 +283,6 @@ export function Inspector() {
           <label className="field field-wide"><span>Text</span><textarea rows={12} value={refText} onChange={(event) => setRefText(event.target.value)} placeholder="Paste the document or notes here." /></label>
         </div>
       </Modal>
-    </aside>
+    </motion.aside>
   );
 }

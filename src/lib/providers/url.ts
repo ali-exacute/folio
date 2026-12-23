@@ -2,10 +2,29 @@ import type { Connection, SecretRecord } from '../../types';
 import type { ResolvedUrls } from './types';
 import { ProviderError } from './errors';
 
+export function isSensitiveQueryKey(key: string): boolean {
+  const tokens = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((token) => ['key', 'apikey', 'token', 'accesstoken', 'refreshtoken', 'authtoken', 'secret', 'clientsecret', 'secretkey', 'password', 'passwd', 'pwd', 'signature', 'sig', 'auth', 'authorization'].includes(token));
+}
+
+export function stripSensitiveQueryParams(raw: string): string {
+  try {
+    const target = new URL(raw);
+    for (const key of Array.from(target.searchParams.keys())) {
+      if (isSensitiveQueryKey(key)) target.searchParams.delete(key);
+    }
+    return target.toString();
+  } catch { return raw; }
+}
+
 function rejectCredentialParams(target: URL): void {
-  const sensitive = /(^|[-_])(key|api_key|apikey|access_token|auth_token|token|secret|password|signature|sig)([-_]|$)/i;
   for (const key of target.searchParams.keys()) {
-    if (sensitive.test(key)) {
+    if (isSensitiveQueryKey(key)) {
       throw new ProviderError('bad-request', 'The API URL appears to contain a credential in its query string. Remove it and put the key in the key field.');
     }
   }

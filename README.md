@@ -9,12 +9,17 @@ A quiet, clipboard-first AI workspace for your own API keys and endpoints. Stati
 - **Bring your own endpoint.** OpenAI-compatible Chat Completions, Anthropic Messages, and Google Gemini are supported. Presets cover OpenAI, DeepSeek, OpenRouter, Groq, Anthropic, Gemini, Mistral, xAI, Together, Ollama, LM Studio, Azure-style gateways, and a custom URL.
 - **Clipboard is the first-class input.** Paste text into the composer, paste an image, paste a text file, or open the attachment sheet and paste there. Mixed clipboard contents never swallow the text. A file picker, drag and drop, downloads, and popups are optional, never required.
 - **A conversation is a tree.** Regenerate a reply, edit a user message as a new branch, walk sibling versions, fork the active path into a new thread, and compare two or three models side by side. Every reply is kept as a branch until you choose what stays active.
-- **Context you can inspect.** Per-thread instructions, reusable pasted references, a token-budget estimate, per-model context/output limits, optional prices, actual provider usage, and a redacted preview of the next request.
+- **Context you can inspect.** Workspace, project, and per-thread instructions compose in order, followed by active skills, then enabled project and thread references. A token-budget estimate, per-model context/output limits, optional prices, actual provider usage, and a redacted preview of the next request keep it legible.
 - **Workspaces and folders.** Keep related threads in local workspaces with their own instructions, default model, default skills, and folders. Workspaces stay in this browser.
+- **Projects.** Group threads under a project with its own instructions, reusable sources, default model, and accent colour. Project instructions and sources layer over workspace defaults and under each thread's own instructions; deleting a project keeps its threads.
+- **Temporary chats.** Start a memory-only chat that never enters IndexedDB, backups, search, or project lists. Folio warns before you leave one, and a reload discards it.
 - **Skills from GitHub.** Read Agent Skills from your repository, create and edit `SKILL.md` files from Settings → Skills with a fine-grained token, and activate them from the composer slash menu. Skills are instructions only; Folio does not execute their scripts.
-- **Useful reuse.** Saved prompts with double-brace variables and a slash menu, search across messages and branches, pin and archive, copy a transcript as Markdown, and clipboard-first workspace backups. New threads get a title from the selected model at Low effort after the first reply; rename it any time.
-- **Built to survive.** Threads, message nodes, references, prompts, workspaces, folders, connections, and attachments live in IndexedDB. A reload in the middle of a stream keeps the partial reply as an interrupted branch. If saving becomes unavailable, a persistent banner says so instead of pretending the data is safe.
-- **A deliberate interface.** A cool-paper editorial workbench with a dark counterpart, local Newsreader/Manrope/JetBrains Mono fonts, keyboard shortcuts, a command palette, focus-trapped dialogs, reduced-motion support, and mobile drawers.
+- **Artifacts.** Turn a completed code block into an HTML, SVG, Markdown, or code artifact. Every edit and restore adds an immutable numbered version, and a model revision can be accepted as a new version. HTML and SVG previews are sanitized with DOMPurify and rendered in a sandboxed `blob:` iframe under a restrictive CSP.
+- **Share read-only links.** Pack the active branch, optional reasoning, and optional latest artifacts into a `#/s/` URL using fflate deflate and base64url. Links are capped at 24,000 characters, never uploaded, open read-only, and add the shared conversation to local storage only when you choose **Save a copy**.
+- **Useful reuse.** Saved prompts with double-brace variables and a slash menu, search across messages and branches, pin and archive, copy a transcript as Markdown, and clipboard-first workspace backups including projects and artifact versions. New threads get a title from the selected model at Low effort after the first reply; rename it any time.
+- **Built to survive.** Threads, message nodes, references, prompts, workspaces, folders, projects, artifacts and their versions, connections, and attachments live in IndexedDB. A reload in the middle of a stream keeps the partial reply as an interrupted branch. If saving becomes unavailable, a persistent banner says so instead of pretending the data is safe.
+- **Installable offline PWA.** A web manifest, locally generated icons, and a build-generated service worker precache the app shell. A waiting update asks before reloading. Offline covers the shell and local data, not model or GitHub requests.
+- **A deliberate interface.** A Luminous Glass workbench with translucent surfaces, a dark counterpart, system UI and monospace type stacks (no font files or remote assets), keyboard shortcuts, a command palette, focus-trapped dialogs, reduced-motion and reduced-transparency support, and mobile drawers.
 
 ## Use it on GitHub Pages
 
@@ -25,7 +30,7 @@ The repository root contains the existing reference apps, so the Pages workflow 
 3. Run the **Deploy Folio to GitHub Pages** workflow, or push a change under `folio/`. The included workflow is `.github/workflows/folio-pages.yml`.
 4. Open the published `https://<user>.github.io/<repo>/` URL.
 
-The app uses relative asset paths, so it works at a user-site root or a project subpath. There is no build secret. The build output is `folio/dist/`.
+The app uses relative asset paths, so it works at a user-site root or a project subpath. There is no build secret. The build output is `folio/dist/`. The build also copies the web manifest and locally generated icons and emits `dist/sw.js`, a precache service worker keyed to the build's contents; there is no extra workflow step.
 
 The Pages workflow runs the checks before deploying: type-checking, unit tests, Playwright browser tests, and the production build under a repository subpath. A separate **Check Folio** workflow runs the same checks for pushes and pull requests.
 
@@ -51,6 +56,30 @@ Skills are Agent Skills-compatible folders under `skills/<name>/SKILL.md` in you
 
 The app calls GitHub's Contents API directly: no clone, no backend, and no download step. Saving commits `SKILL.md` to GitHub; deleting commits its removal. Activate a skill from the `/` menu or the inspector. Workspace defaults are inherited by their threads. If an active skill cannot be loaded, sending is blocked rather than silently dropping it. Scripts, `references/`, and `assets/` are not run or expanded by Folio.
 
+## Projects and temporary chats
+
+Projects sit above threads and below workspaces. Each project has instructions, reusable sources, a default model for new threads, and an optional accent colour. Sources are pasted text references that can be toggled or edited from the project home; a completed reply inside a project can also be saved as a project source. Deleting a project keeps its threads and unfiles them, but deletes its sources.
+
+Context is composed in a fixed order for the request, the inspector preview, and the token estimate: workspace instructions, project instructions, thread instructions, active skills, then enabled project sources, then enabled thread sources. Duplicate references are dropped. A project's default model applies when you start a thread there; thread instructions come last and can override the project's instructions.
+
+Temporary chats start from **New thread options → New temporary chat** or the command palette. They live only in memory: the thread, its messages, references, attachments, and any artifacts created there are not written to IndexedDB, backups, search, or project lists. Folio confirms before you switch away from one, and a reload discards it. Temporary chats cannot be forked.
+
+## Artifacts and share links
+
+Use **Open as artifact** on any completed assistant code block. HTML, SVG, Markdown, and code artifacts open in a side panel with preview and source views, an editable title, copy, and download. Editing the source or restoring an older version saves a new immutable version; the history records Created, Edited, Restored, and Model revision. **Ask model to revise** puts the current version and your instruction in the composer, and accepting the reply saves it as a new version. Deleting an artifact deletes its versions, and deleting a thread removes its artifacts. Artifacts and all versions are included in backups; artifacts created in temporary chats stay in memory.
+
+HTML and SVG previews are static. DOMPurify plus a scrub pass removes scripts, forms, links, frames, event handlers, and remote URLs while keeping inline CSS and `data:` images. The preview document is written to a `blob:` URL and loaded in an iframe with `sandbox=""` and its own CSP (`default-src 'none'`, `script-src 'none'`, `img-src data:`, `style-src 'unsafe-inline'`). Markdown and code previews use the normal renderer. Nothing in a preview can run scripts, submit forms, navigate, or fetch remote assets.
+
+**Share** in a thread's menu builds a read-only snapshot from a chosen starting message to the end of the active branch. Reasoning is excluded by default; artifacts are off by default and include only each artifact's latest version. Attachments are never included (a note marks where they were omitted); keys, headers, connection details, instructions, and references are excluded too. The payload is versioned, validated with Zod, deflated with fflate, and encoded as base64url after `#/s/`. The full link must stay at or under 24,000 characters; the dialog refuses to copy an over-limit link. Decoding also caps compressed and decompressed bytes (18,000 and 1,000,000), rejects invalid or tampered data, and shows an error without importing anything. Opening a share link is read-only and does not import its conversation or artifacts; **Save a copy** is the explicit action that creates a local thread, with any shared artifacts. There is no upload endpoint.
+
+## Install as an app and work offline
+
+Folio ships a web manifest (`public/manifest.webmanifest`) and local icons, so a supported browser can install it as a standalone app. **Settings → About → Install app** uses the browser's install prompt when one is offered; otherwise it shows the browser-menu and iOS **Add to Home Screen** instructions. Icons are generated by `scripts/generate-icons.mjs` and committed; the manifest uses 192 and 512 px icons, with a 180 px Apple touch icon.
+
+The production build writes `dist/sw.js` from the current build output and a content-derived cache version. It precaches the app shell, serves same-origin static assets cache-first, and serves navigations network-first with a cached fallback. The worker registers only in production builds, and browsers only allow it over HTTPS or localhost. When a new worker is installed and waiting, Folio shows a notice; **Reload to update** is the only action that activates it and reloads. Old shell caches are removed on activation.
+
+Offline coverage is the app shell and data already stored in this browser: local threads, projects, artifacts, and a cached share link can still open. Model requests, GitHub skill calls, and the update check still need the network; API responses are never cached and there is no offline send queue or background sync. A first visit or a browser without service-worker support has no offline shell; private windows and storage eviction may discard it. The worker only handles same-origin GETs, and install prompts and storage eviction are browser-controlled.
+
 ## Horizon and other locked-down browsers
 
 The interface is built around what still works when file pickers, downloads, popups, and external assets do not:
@@ -59,18 +88,22 @@ The interface is built around what still works when file pickers, downloads, pop
 - When the clipboard contains both text and an image, the text stays in the message and a non-blocking offer lets you attach the image.
 - The paperclip opens a paste-first **Add an attachment** sheet. Browsing files is a secondary button there. Plain text pasted into that sheet becomes a text attachment.
 - Backup export copies JSON to the clipboard. Import accepts pasted JSON. If clipboard writes are blocked, a dialog opens with the text preselected so Ctrl/Cmd+C can finish the job.
-- Markdown links open in a new tab when the browser allows it. There are no QR codes, install prompts, or popup-only flows.
+- Artifact HTML and SVG previews use sandboxed `blob:` iframes with no script permission. If the browser blocks blob frames, use Source view, copy, and download; the preview is optional.
+- Share links are built and decoded locally, and copying one uses the same selectable-text fallback. Opening a link does not import it until **Save a copy**.
+- Install and offline behavior depend on service-worker and install-prompt support. Without them, Folio still works online; there is no install gate.
+- Markdown links open in a new tab when the browser allows it. There are no QR codes, popup-only flows, or automatic install prompts; installation is offered from Settings when the browser supports it.
 
 No browser test can reproduce Horizon's clipboard bridge exactly. The repository includes a manual checklist in [Manual Horizon pass](#manual-horizon-pass).
 
 ## Privacy and data
 
-- Runtime network traffic goes only to the API origins you configure and, when Skills are configured, GitHub's API. There are no analytics, trackers, remote fonts, CDNs, or favicon fetches.
-- A strict Content-Security-Policy is injected into production builds. Scripts are self-hosted; there is no inline script in production. Model output is rendered as Markdown with raw HTML disabled, links are scheme-checked, and KaTeX trust is off.
-- Threads, nodes, references, prompts, workspaces, folders, connections, model profiles, and attachments are stored in the browser's IndexedDB. Only non-secret appearance and repository preferences are mirrored to localStorage for pre-paint theme selection.
+- Runtime network traffic goes only to the API origins you configure, GitHub's API when Skills are configured, and the same-origin static files that load the app shell. The service worker caches only same-origin app-shell GETs. There are no analytics, trackers, remote fonts, CDNs, or favicon fetches.
+- A strict Content-Security-Policy is injected into production builds: `script-src 'self'`, `style-src 'self' 'unsafe-inline'`, `img-src 'self' data: blob:`, `connect-src http: https: ws: wss:`, and `frame-src blob:` so only sandboxed artifact previews can use a frame. Scripts are self-hosted and there is no inline script in production. Artifact HTML/SVG is sanitized with bundled DOMPurify and a scrub pass, then loaded in a `sandbox=""` iframe from a `blob:` URL with its own `default-src 'none'` CSP (`script-src 'none'`, `img-src data:`, `style-src 'unsafe-inline'`); scripts, forms, links, frames, and remote assets cannot run. Model output is rendered as Markdown with raw HTML disabled, links are scheme-checked, and KaTeX trust is off.
+- Threads, nodes, references, prompts, workspaces, folders, projects, artifacts and their versions, connections, model profiles, and attachments are stored in the browser's IndexedDB. Temporary chats are memory-only and never written there. Only non-secret appearance and repository preferences are mirrored to localStorage for pre-paint theme selection. The PWA's Cache Storage holds app-shell files, not chats, keys, or API responses.
+- **Share** links encode the selected snapshot in the URL fragment (`#/s/…`), which browsers do not send in HTTP requests; nothing is uploaded. The snapshot includes selected message text, model ids, the title, and optionally reasoning and latest artifact content. Keys, auth headers, connection details, instructions, references, and attachments are excluded. The payload is compressed and encoded, not encrypted, and anyone with the link can read it; there is no expiry or revocation.
 - A static site cannot protect a key from someone with access to the browser or from an XSS bug in a dependency. Use a scoped key, keep the app on a dedicated origin/custom domain when that matters, and do not use shared machines for persistent keys.
 - GitHub Pages sites under the same `<user>.github.io` origin share browser storage. This app namespaces its database, but it cannot isolate it from another project on that origin.
-- **Erase everything** stops active requests, clears IndexedDB, clears session secrets, and resets the workspace. **Import backup** replaces the workspace after confirmation. Backups include text attachments and workspaces/folders; keys, custom auth headers, sensitive query values, images, and the GitHub token are excluded unless you tick the secret/image boxes. The GitHub token is never included in a backup.
+- **Erase everything** stops active requests, clears IndexedDB, clears session secrets, and resets the workspace. **Import backup** replaces the workspace after confirmation. Backups include text attachments, workspaces/folders, projects, and artifacts with all versions; temporary chats are excluded. Keys, custom auth headers, sensitive query values, images, and the GitHub token are excluded unless you tick the secret/image boxes. The GitHub token is never included in a backup. Older v1 backups still import.
 
 ## Run locally
 
@@ -102,14 +135,15 @@ Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to another Chromium binary if needed. On CI
 
 ### What the tests cover
 
-- **Unit:** SSE chunk boundaries and multiline events, URL normalization and auth headers, OpenAI/Anthropic/Gemini request shapes, gateway capability discovery, reasoning-effort defaults, token estimates, conversation-tree operations, clipboard classification, image signature sniffing, prompt variables, model-key identity, generated-title normalization, skill frontmatter validation, UTF-8 base64, and GitHub commit conflict handling.
-- **Browser (Playwright):** first-run connection, model discovery and manual IDs, gateway reasoning metadata, live thinking, themed effort menu, saved-profile capability refresh, generated titles and manual rename, skill authoring/activation and workspace default skills, workspace instructions/default model and folders, streaming Markdown, code, tables, persistence, command palette and theme toggle, mixed/image/text-file paste, provider payload inspection, stop and retry, regenerate and branch switching, edit as a sibling, references, prompt variables, compare mode, clipboard backup/erase/import round trip, blocked clipboard fallback, large-paste references, failed-send draft retention, fork attachment retention, erase-during-stream recovery, endpoint key clearing, Anthropic and Gemini streaming, mobile drawers and overflow, and axe accessibility smoke checks in light and dark themes.
+- **Unit:** SSE chunk boundaries and multiline events, URL normalization and auth headers, OpenAI/Anthropic/Gemini request shapes, gateway capability discovery, reasoning-effort defaults, token estimates, conversation-tree operations, clipboard classification, image signature sniffing, prompt variables, model-key identity, generated-title normalization, skill frontmatter validation, UTF-8 base64, GitHub commit conflict handling, workspace/project/thread instruction order and reference dedupe, backup v1 compatibility and v2 project/artifact normalization, share-codec round trips with tampered, truncated, oversized, and decompression-bomb rejection, static artifact sanitization and preview CSP, and immutable artifact version save/restore/delete actions.
+- **Browser (Playwright):** first-run connection, model discovery and manual IDs, gateway reasoning metadata, live thinking, themed effort menu, saved-profile capability refresh, generated titles and manual rename, skill authoring/activation and workspace default skills, workspace instructions/default model and folders, streaming Markdown, code, tables, persistence, command palette and theme toggle, mixed/image/text-file paste, provider payload inspection, stop and retry, regenerate and branch switching, edit as a sibling, references, prompt variables, compare mode, clipboard backup/erase/import round trip, blocked clipboard fallback, large-paste references, failed-send draft retention, fork attachment retention, erase-during-stream recovery, endpoint key clearing, Anthropic and Gemini streaming, mobile drawers and overflow, axe accessibility smoke checks in light and dark themes, projects (instruction/source layering, default model, delete keeps threads), temporary chats (memory-only, excluded from search, gone after reload), artifacts (sandboxed preview, immutable version save/restore, cascade delete), and share links (fresh-browser read-only view, malformed/oversized rejection, save only on request).
+- **Production smoke:** `npm run test:subpath` builds, serves the app under `/folio/` with the strict production CSP, and verifies relative asset paths.
 
 ## Manual Horizon pass
 
 Run these in the real Horizon session, because the local browser cannot reproduce its clipboard bridge or iframe policy:
 
-1. Open the GitHub Pages URL. Confirm fonts and layout load with no external font/CDN requests.
+1. Open the GitHub Pages URL. Confirm the Luminous Glass layout uses system fonts and loads with no external font/CDN requests.
 2. Paste a URL and key into the connection dialog. Confirm the key field is masked. Test the connection.
 3. Copy a Snipping Tool screenshot and paste it into the composer. Confirm a thumbnail appears, send it, and confirm the provider sees the image.
 4. Copy text plus an image from Word/Excel/a web page and paste. Confirm the text remains in the message and an attachment offer appears. Attach the image if wanted.
@@ -118,19 +152,27 @@ Run these in the real Horizon session, because the local browser cannot reproduc
 7. Confirm file browsing/downloads can be ignored for all essential flows.
 8. Send a prompt, reload while it streams, and confirm the partial branch is visible and can be retried.
 9. Open the sidebar and inspector on a narrow window, close them, and confirm no horizontal scrolling.
+10. Create a project with instructions, a source, and a default model. Start a thread there, send a prompt, and confirm the project context reaches the provider. Delete the project and confirm the thread remains.
+11. Start a temporary chat from **New thread options**, send a message, confirm it is absent from search, reload, and confirm it is gone.
+12. Ask for an HTML code block, then choose **Open as artifact** on the completed reply. Confirm inline CSS and `data:` images render while scripts, forms, links, and remote assets do not run or load. Edit the source, save version 2, restore version 1, and confirm version 3. If blob iframes are blocked, confirm Source, copy, and download still work.
+13. Share a thread, open the link in a fresh window, and confirm it is read-only with no local thread until **Save a copy**. Confirm a malformed or over-24,000-character link shows an error, and that blocked clipboard writes show the selectable-text fallback.
+14. If the browser supports installation and service workers, install Folio, reload offline, and confirm the shell and stored local data open while model sends still require the network. When a new build is deployed, confirm the update notice waits for **Reload to update**.
 
 ## Project shape
 
 ```text
 folio/
   src/
-    components/           modal, Markdown, attachment view, toasts
+    components/           modal, Markdown, attachment view, toasts, PWA notice
     features/
       connections/        connection editor and model picker
       chat/               sidebar, top bar, messages, composer, compare
       inspector/          context budget, references, generation, activity
+      projects/           project home, instructions, sources, threads
+      artifacts/          static HTML/SVG sanitizer, preview, version history
+      share/              deflate/base64url codec, share dialog, read-only view
       prompts/            prompt library
-      settings/           settings sections
+      settings/           settings sections and install card
       backup/             clipboard backup, import, erase
       palette/            command palette
       shortcuts/          shortcut sheet
@@ -142,18 +184,20 @@ folio/
       clipboard/          paste classification
       images/             decode, validate, resize, encode
       ui/                 copy fallback
+      pwa.ts              install prompt, service-worker registration, update state
     store/                Zustand state and persistence actions
-    styles/               design tokens and layout
+    styles/               Luminous Glass tokens and layout
+  scripts/                local PWA icon generator
   tests/unit/             Vitest
   tests/e2e/              Playwright, mock provider, subpath smoke
-  public/                 theme boot script, favicon, .nojekyll
+  public/                 theme boot script, favicon, manifest, icons, .nojekyll
 ```
 
-The root `.github/workflows/` files are the only required additions outside this folder. The two older apps remain untouched as reference material.
+The production build writes `dist/sw.js` from the current output; it is generated, not checked in. The root `.github/workflows/` files are the only required additions outside this folder. The two older apps remain untouched as reference material.
 
 ## Non-goals and honest limits
 
-No backend, proxy, accounts, cloud sync, or server-held secrets. No tool/function calling, MCP, web search, code execution, artifact previews, OCR, PDF parsing, vector search, or general automatic summarization. Skills are instructions only; their scripts are not executed. Context is never silently trimmed: when a known context window would be exceeded, sending is blocked and the inspector shows the breakdown. Model capabilities and prices come from the endpoint when available and are otherwise user-editable; Folio does not fetch a price list. Titles use one extra Low-effort call to the selected model after the first reply, falling back to the first user line; rename any time.
+No backend, proxy, accounts, cloud sync, server-held secrets, or upload service. Share links are self-contained snapshots in the URL fragment, not hosted pages: there is no upload fallback, expiry, revocation, or access control, and anyone with the link can read it. No tool/function calling, MCP, web search, code execution, OCR, PDF parsing, vector search, or general automatic summarization. Artifacts are not an app runtime: HTML/SVG previews are static, sanitized, script-free documents in a sandboxed iframe; forms, navigation, and remote assets are blocked, and other artifact kinds use the normal Markdown/code renderer. Temporary chats avoid local persistence, not network traffic: messages sent from them still go to your model endpoint, and they cannot be forked or recovered after a reload. Skills are instructions only; their scripts are not executed. The offline PWA caches the app shell only: model requests, GitHub calls, updates, and anything not already in local storage need the network, and there is no background sync or offline send queue. Install and service-worker behavior depends on the browser and HTTPS. Context is never silently trimmed: when a known context window would be exceeded, sending is blocked and the inspector shows the breakdown. Model capabilities and prices come from the endpoint when available and are otherwise user-editable; Folio does not fetch a price list. Titles use one extra Low-effort call to the selected model after the first reply, falling back to the first user line; rename any time.
 
 Some providers do not support browser CORS at all. That is a hosting/provider limitation, not something a static page can fix. If the host strips image bytes from the clipboard, the app explains the limitation but cannot bypass it.
 
@@ -163,3 +207,5 @@ Some providers do not support browser CORS at all. That is a hosting/provider li
 | --- | --- |
 | ![Welcome](docs/screenshots/welcome.png) | ![Model picker](docs/screenshots/models.png) |
 | ![Dark theme](docs/screenshots/chat-dark.png) | ![Mobile](docs/screenshots/mobile.png) |
+| ![Project home](docs/screenshots/project-home.png) | ![Artifact panel](docs/screenshots/artifact.png) |
+| ![Share dialog](docs/screenshots/share.png) | |

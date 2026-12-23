@@ -12,7 +12,8 @@ export function getPath(nodes: Record<string, MessageNode>, leafId: string | nul
   while (current && !seen.has(current.id)) {
     seen.add(current.id);
     path.push(current);
-    current = current.parentId ? nodes[current.parentId] : undefined;
+    const parent: MessageNode | undefined = current.parentId ? nodes[current.parentId] : undefined;
+    current = parent && parent.threadId === current.threadId ? parent : undefined;
   }
   return path.reverse();
 }
@@ -30,7 +31,8 @@ export function getSiblings(nodes: Record<string, MessageNode>, node: MessageNod
 export function latestDescendant(nodes: Record<string, MessageNode>, nodeId: string): string {
   let current = nodeId;
   for (let i = 0; i < 1000; i += 1) {
-    const children = Object.values(nodes).filter((node) => node.parentId === current);
+    const threadId = nodes[current]?.threadId;
+    const children = Object.values(nodes).filter((node) => node.parentId === current && node.threadId === threadId);
     if (children.length === 0) return current;
     children.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     current = children[children.length - 1].id;
@@ -55,7 +57,7 @@ export function validateTree(threadId: string, nodes: Record<string, MessageNode
   const errors: string[] = [];
   for (const node of Object.values(nodes)) {
     if (node.threadId !== threadId) continue;
-    if (node.parentId && !nodes[node.parentId]) errors.push('Missing parent for ' + node.id);
+    if (node.parentId && (!nodes[node.parentId] || nodes[node.parentId].threadId !== node.threadId)) errors.push('Missing parent for ' + node.id);
     const seen = new Set<string>();
     let current: MessageNode | undefined = node;
     while (current) {

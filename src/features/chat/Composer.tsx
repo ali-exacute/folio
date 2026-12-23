@@ -8,6 +8,7 @@ import type { Attachment, LoadedSkill, Prompt, ReasoningEffort, Thread } from '.
 import { editMessage, sendCompare, sendMessage, stopThread } from '../../lib/chat/runtime';
 import { hasStreamingNode } from '../../lib/chat/tree';
 import { getAttachment, saveAttachment } from '../../lib/storage/db';
+import { rememberAttachment } from '../../lib/storage/attachmentCache';
 import { processImageBlob, processTextFile, sniffImageMime } from '../../lib/images/process';
 import { dataUrlToFile, isImageLikeFile, isTextLikeFile, readClipboard } from '../../lib/clipboard/paste';
 import { LARGE_PASTE_CHARS, MAX_IMAGES_PER_MESSAGE, resolvedReasoningEffort } from '../../lib/constants';
@@ -216,6 +217,7 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   };
 
   const addFiles = async (files: File[]) => {
+    const temporary = Boolean(thread?.temporary);
     let imageCount = pending.filter((item) => item.kind === 'image').length;
     for (const file of files) {
       const image = await looksLikeImage(file);
@@ -225,7 +227,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
           const processed = await processImageBlob(file, file.name);
           const id = uid('a');
           const attachment: Attachment = { id, kind: 'image', name: processed.name, mime: processed.mime, size: processed.blob.size, width: processed.width, height: processed.height, createdAt: Date.now(), blob: processed.blob };
-          try { await saveAttachment(attachment); } catch { /* the in-memory cache still works */ }
+          if (temporary) rememberAttachment(attachment);
+          else try { await saveAttachment(attachment); } catch { /* the in-memory cache still works */ }
           imageCount += 1;
           setPending((items) => [...items, { id, name: attachment.name, kind: 'image', size: attachment.size, width: attachment.width, height: attachment.height, url: URL.createObjectURL(attachment.blob) }]);
         } catch (error) {
@@ -236,7 +239,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
           const processed = await processTextFile(file);
           const id = uid('a');
           const attachment: Attachment = { id, kind: 'text', name: processed.name, mime: 'text/plain', size: processed.size, createdAt: Date.now(), blob: processed.blob };
-          try { await saveAttachment(attachment); } catch { /* cache fallback */ }
+          if (temporary) rememberAttachment(attachment);
+          else try { await saveAttachment(attachment); } catch { /* cache fallback */ }
           setPending((items) => [...items, { id, name: attachment.name, kind: 'text', size: attachment.size }]);
         } catch (error) {
           pushToast(error instanceof Error ? error.message : 'That text file could not be attached.', 'error');

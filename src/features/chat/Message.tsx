@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertCircle, Check, ChevronLeft, ChevronRight, Copy, GitBranch, Pencil, RefreshCw, RotateCcw, Square } from 'lucide-react';
+import { AlertCircle, BookmarkPlus, Check, ChevronLeft, ChevronRight, Copy, GitBranch, Pencil, RefreshCw, RotateCcw, Square } from 'lucide-react';
 import type { MessageNode } from '../../types';
 import { useApp } from '../../store/app';
 import { Markdown } from '../../components/Markdown';
@@ -18,18 +18,28 @@ function finishNotice(reason?: string): string | null {
   return null;
 }
 
-export function Message({ node, onEdit, onBranch }: {
+export function Message({ node, onEdit, onBranch, isLatestAssistant }: {
   node: MessageNode;
   onEdit?: (node: MessageNode) => void;
   onBranch?: (node: MessageNode) => void;
+  isLatestAssistant?: boolean;
 }) {
+  const thread = useApp((state) => state.threads.find((item) => item.id === node.threadId) || null);
   const nodes = useApp((state) => state.nodes);
   const switchSibling = useApp((state) => state.switchSibling);
   const pushToast = useApp((state) => state.pushToast);
+  const saveMessageToProjectSource = useApp((state) => state.saveMessageToProjectSource);
+  const pendingArtifactRevision = useApp((state) => state.pendingArtifactRevision);
+  const artifacts = useApp((state) => state.artifacts);
+  const acceptArtifactRevision = useApp((state) => state.acceptArtifactRevision);
+  const dismissArtifactRevision = useApp((state) => state.dismissArtifactRevision);
   const [copied, setCopied] = useState(false);
   const siblings = siblingInfo(nodes, node);
   const notice = node.role === 'assistant' ? finishNotice(node.finishReason) : null;
   const streaming = node.status === 'streaming';
+  const revisionArtifact = pendingArtifactRevision && pendingArtifactRevision.threadId === node.threadId && node.createdAt >= pendingArtifactRevision.since
+    ? artifacts.find((artifact) => artifact.id === pendingArtifactRevision.artifactId) || null : null;
+  const showRevisionOffer = Boolean(revisionArtifact && isLatestAssistant && node.role === 'assistant' && node.status === 'complete' && node.text.trim());
 
   const copy = async () => {
     const ok = await copyText(node.text || node.reasoning || '');
@@ -38,6 +48,21 @@ export function Message({ node, onEdit, onBranch }: {
       setTimeout(() => setCopied(false), 1600);
       pushToast('Copied to clipboard.', 'success');
     } else pushToast('Clipboard was blocked. Use the copy dialog.', 'error');
+  };
+
+  const saveToProject = async () => {
+    const reference = await saveMessageToProjectSource(node.id);
+    if (reference) pushToast('Saved to project sources.', 'success');
+    else pushToast('This reply could not be saved to project sources.', 'error');
+  };
+
+  const acceptRevision = async () => {
+    if (!revisionArtifact) return;
+    const fenced = /```[^\n]*\n([\s\S]*?)```/.exec(node.text);
+    const content = (fenced ? fenced[1] : node.text).trim();
+    if (!content) { pushToast('This reply has no content to save.', 'error'); return; }
+    const version = await acceptArtifactRevision(revisionArtifact.id, content);
+    if (version) pushToast('Saved as version ' + version.version + '.', 'success');
   };
 
   const branchNav = siblings.count > 1 ? (
@@ -80,7 +105,7 @@ export function Message({ node, onEdit, onBranch }: {
       </div>
       <ReasoningPanel reasoning={node.reasoning} streaming={streaming} hasText={Boolean(node.text)} />
       {streaming && !node.text && !node.reasoning ? <div className="thinking-line"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token…</div> : null}
-      {node.text ? <Markdown text={node.text} className={streaming ? 'is-streaming' : ''} /> : null}
+      {node.text ? <Markdown text={node.text} className={streaming ? 'is-streaming' : ''} artifactContext={{ threadId: node.threadId, nodeId: node.id, status: node.status }} /> : null}
       {streaming && node.text ? <span className="stream-caret" aria-hidden="true" /> : null}
       {node.status === 'error' ? (
         <div className="error-box" role="alert">
@@ -91,11 +116,19 @@ export function Message({ node, onEdit, onBranch }: {
       ) : null}
       {node.status === 'stopped' ? <div className="status-note">Stopped before completion. Regenerate for a complete reply.</div> : null}
       {notice && node.status !== 'error' ? <div className="status-note">{notice}</div> : null}
+      {showRevisionOffer && revisionArtifact ? (
+        <div className="artifact-offer" role="status">
+          <span>Use this reply as a new version of <strong>{revisionArtifact.title}</strong>?</span>
+          <button type="button" className="btn btn-small btn-primary" onClick={() => void acceptRevision()}>Save as new version</button>
+          <button type="button" className="btn btn-small btn-quiet" onClick={() => dismissArtifactRevision()}>Dismiss</button>
+        </div>
+      ) : null}
       <div className="message-actions">
         {streaming ? <button type="button" className="action-btn" onClick={() => stopNode(node.id)} title="Stop" aria-label="Stop generating"><Square size={13} fill="currentColor" /></button> : null}
         {!streaming ? <button type="button" className="action-btn" onClick={() => void copy()} title="Copy reply" aria-label="Copy reply">{copied ? <Check size={14} /> : <Copy size={14} />}</button> : null}
         {!streaming && node.status !== 'error' ? <button type="button" className="action-btn" onClick={() => void regenerateNode(node.id)} title="Regenerate" aria-label="Regenerate reply"><RefreshCw size={14} /></button> : null}
         {node.status === 'error' ? <button type="button" className="action-btn" onClick={() => void retryNode(node.id)} title="Retry" aria-label="Retry reply"><RotateCcw size={14} /></button> : null}
+        {thread?.projectId && node.status === 'complete' && node.text.trim() ? <button type="button" className="action-btn" onClick={() => void saveToProject()} title="Save to project sources" aria-label="Save to project sources"><BookmarkPlus size={14} /></button> : null}
         {onBranch ? <button type="button" className="action-btn" onClick={() => onBranch(node)} title="Branch from here" aria-label="Branch from here"><GitBranch size={14} /></button> : null}
       </div>
     </article>

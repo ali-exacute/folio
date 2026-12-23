@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, Plus } from 'lucide-react';
 import { useApp } from '../../store/app';
 import type { MessageNode, Thread } from '../../types';
@@ -7,6 +7,7 @@ import { Message } from './Message';
 import { Composer, type EditingMessage } from './Composer';
 import { ComparePanel } from './ComparePanel';
 import { formatCount } from '../../lib/format';
+const LazyProjectHome = lazy(() => import('../projects/ProjectHome').then((module) => ({ default: module.ProjectHome })));
 
 function WelcomeBody({ thread }: { thread: Thread | null }) {
   const connections = useApp((state) => state.connections);
@@ -49,6 +50,7 @@ export function WelcomeView() {
 
 export function ChatView() {
   const thread = useApp((state) => state.activeThreadId ? state.threads.find((item) => item.id === state.activeThreadId) || null : null);
+  const activeProjectId = useApp((state) => state.activeProjectId);
   const nodes = useApp((state) => state.nodes);
   const compareView = useApp((state) => state.compareView);
   const setActiveLeaf = useApp((state) => state.setActiveLeaf);
@@ -125,7 +127,7 @@ export function ChatView() {
     });
   };
 
-  if (!thread) return <WelcomeView />;
+  if (!thread) return activeProjectId ? <Suspense fallback={null}><LazyProjectHome /></Suspense> : <WelcomeView />;
   if (displayPath.length === 0 && !compare) {
     return (
       <div className="chat-pane is-empty">
@@ -142,7 +144,7 @@ export function ChatView() {
       <div className="chat-scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="chat-column">
           {displayPath.map((node) => (
-            <Message key={node.id} node={node} onEdit={node.role === 'user' && !streaming ? onEdit : undefined} onBranch={!streaming ? onBranch : undefined} />
+            <Message key={node.id} node={node} onEdit={node.role === 'user' && !streaming ? onEdit : undefined} onBranch={!streaming ? onBranch : undefined} isLatestAssistant={node.id === lastAssistant?.id} />
           ))}
           {compare ? <ComparePanel threadId={compare.threadId} parentId={compare.parentId} groupId={compare.groupId} /> : null}
           <div className="chat-end" aria-hidden="true" />

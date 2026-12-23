@@ -1,7 +1,7 @@
 import type { AuthKind, GenerationSettings, Protocol, ReasoningEffort, UiSettings } from '../types';
 
 export const APP_NAME = 'Folio';
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.4.0';
 export const DB_NAME = 'folio-db';
 export const UI_KEY = 'folio.ui.v1';
 export const ACTIVE_WORKSPACE_KEY = 'folio.workspace.v1';
@@ -19,7 +19,7 @@ export function resolvedReasoningEffort(effort: ReasoningEffort): Exclude<Reason
 }
 
 export function defaultUiSettings(): UiSettings {
-  return { theme: 'system', textSize: 'comfortable', sendOnEnter: true, lastModelKey: null };
+  return { theme: 'system', textSize: 'comfortable', sendOnEnter: true, lastModelKey: null, reduceTransparency: false };
 }
 
 export const PROTOCOL_LABELS: Record<Protocol, string> = {

@@ -64,12 +64,50 @@ try {
   await area.press('Enter');
   await page.getByText('END_OF_MOCK', { exact: false }).waitFor({ timeout: 20000 });
   const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
-  const strictCsp = Boolean(csp && csp.includes("script-src 'self';") && !csp.includes("script-src 'self' 'unsafe-inline'"));
+  const strictCsp = Boolean(csp && csp.includes("script-src 'self';") && !csp.includes("script-src 'self' 'unsafe-inline'")
+    && csp.includes('frame-src blob:') && csp.includes("worker-src 'self'"));
+  const manifestCheck = await page.evaluate(async () => {
+    const manifest = await (await fetch('./manifest.webmanifest')).json();
+    const iconsOk = [];
+    for (const icon of manifest.icons || []) iconsOk.push((await fetch('./' + icon.src)).ok);
+    return { manifestOk: manifest.start_url === './' && manifest.scope === './' && (manifest.icons || []).length >= 2 && iconsOk.every(Boolean) };
+  });
+  const manifestOk = manifestCheck.manifestOk;
+  const swReady = await page.evaluate(async () => {
+    if (!('serviceWorker' in navigator)) return false;
+    const registration = await navigator.serviceWorker.ready;
+    return Boolean(registration.active);
+  });
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller), null, { timeout: 15000 });
+  await page.context().setOffline(true);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('textarea[aria-label="Message"]').waitFor({ timeout: 15000 });
+  await page.locator('.message-user .user-text').filter({ hasText: 'Subpath production hello' }).waitFor({ timeout: 15000 });
+  const offlineArea = page.locator('textarea[aria-label="Message"]');
+  await offlineArea.fill('offline send should fail clearly');
+  await offlineArea.press('Enter');
+  await page.locator('.error-box').waitFor({ timeout: 15000 });
+  const offlineError = await page.locator('.error-box').innerText();
+  await page.context().setOffline(false);
+  const onlineArea = page.locator('textarea[aria-label="Message"]');
+  const assistantCount = await page.locator('.message-assistant').count();
+  await onlineArea.fill('Subpath online after offline');
+  await onlineArea.press('Enter');
+  await page.waitForFunction((count) => document.querySelectorAll('.message-assistant').length > count, assistantCount, { timeout: 20000 });
+  await page.locator('.message-assistant .markdown').last().waitFor({ timeout: 20000 });
+  await page.getByText('END_OF_MOCK', { exact: false }).last().waitFor({ timeout: 20000 });
+  const requests = await (await fetch('http://127.0.0.1:4188/__requests')).json();
+  const providerReached = requests.some((item) => JSON.stringify(item.body).includes('Subpath online after offline'));
   console.log('path:', await page.evaluate(() => location.pathname));
   console.log('strict script CSP:', strictCsp);
+  console.log('manifest and icons:', manifestOk);
+  console.log('service worker ready:', swReady);
+  console.log('offline error clear:', /fetch|network|offline/i.test(offlineError));
+  console.log('provider reached after offline:', providerReached);
   console.log('wrong asset paths:', JSON.stringify(wrongOrigin));
   console.log('console errors:', JSON.stringify(errors));
-  if (!strictCsp || wrongOrigin.length || errors.length) throw new Error('Subpath smoke test failed.');
+  const unexpectedErrors = errors.filter((error) => !/ERR_INTERNET_DISCONNECTED/.test(error));
+  if (!strictCsp || !manifestOk || !swReady || !providerReached || !/fetch|network|offline/i.test(offlineError) || wrongOrigin.length || unexpectedErrors.length) throw new Error('Subpath smoke test failed.');
 } finally {
   if (browser) await browser.close().catch(() => {});
   if (mock) mock.kill();

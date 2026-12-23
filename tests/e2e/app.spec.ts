@@ -785,14 +785,32 @@ test.describe('mobile', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.getByRole('button', { name: 'Open threads' }).click();
     await expect(page.locator('.sidebar')).toHaveClass(/is-open/);
+    const sidebarBox = await page.locator('.sidebar').boundingBox();
+    if (sidebarBox) {
+      await page.mouse.move(sidebarBox.x + sidebarBox.width - 24, sidebarBox.y + 180);
+      await page.mouse.down();
+      await page.mouse.move(sidebarBox.x + 24, sidebarBox.y + 180, { steps: 8 });
+      await page.mouse.up();
+    }
+    await expect(page.locator('.sidebar')).not.toHaveClass(/is-open/);
+    await page.getByRole('button', { name: 'Open threads' }).click();
+    await expect(page.locator('.sidebar')).toHaveClass(/is-open/);
     await page.locator('.sidebar-close').click();
     await expect(page.locator('.sidebar')).not.toHaveClass(/is-open/);
-    await sendAndWait(page, 'Mobile hello', 1);
+    await sendAndWait(page, 'artifact-html mobile hello', 1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.getByRole('button', { name: 'Show inspector' }).click();
     await expect(page.locator('.inspector')).toBeVisible();
     await page.locator('.inspector').getByRole('button', { name: 'Close inspector' }).click();
     await expect(page.locator('.inspector')).toHaveCount(0);
+    await page.locator('.message-assistant .code-artifact').last().click();
+    const panel = page.locator('.artifact-panel');
+    await expect(panel).toBeVisible();
+    const panelBox = await panel.boundingBox();
+    expect(panelBox?.width).toBeGreaterThan(380);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await panel.getByRole('button', { name: 'Close artifact' }).click();
+    await expect(panel).toHaveCount(0);
   });
 });
 
@@ -937,4 +955,211 @@ test('accessibility smoke: welcome, chat, and settings', async ({ page }) => {
   await page.getByRole('button', { name: 'Switch workspace: General' }).click();
   await page.getByRole('menuitem', { name: 'Workspace settings…' }).click();
   expect(await scan()).toEqual([]);
+});
+
+async function idbCounts(page: Page): Promise<Record<string, number>> {
+  return await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('folio-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const names = ['threads', 'nodes', 'references', 'projects', 'artifacts', 'artifactVersions'];
+    const counts: Record<string, number> = {};
+    for (const name of names) {
+      if (!db.objectStoreNames.contains(name)) { counts[name] = 0; continue; }
+      counts[name] = await new Promise<number>((resolve, reject) => {
+        const request = db.transaction(name, 'readonly').objectStore(name).count();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    }
+    db.close();
+    return counts;
+  });
+}
+
+test('projects layer instructions and sources, inherit the default model, and deletion keeps chats', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  page.on('dialog', (dialog) => void dialog.accept());
+  await setupMock(page, { model: 'mock-fast' });
+  await page.getByRole('button', { name: 'New project' }).click();
+  const home = page.locator('.project-home');
+  await expect(home).toBeVisible();
+  await home.getByLabel('Project name').fill('Launch brief');
+  await home.getByLabel('Project name').blur();
+  await home.getByLabel('Project instructions').fill('Project rule: keep it brief.');
+  await home.getByLabel('Project instructions').blur();
+  await home.getByLabel('Default model for new threads').selectOption({ label: 'mock-gateway' });
+  await home.getByRole('button', { name: 'Add source' }).click();
+  await home.getByLabel('Source title').fill('Project brief');
+  await home.getByLabel('Source text').fill('Project source fact: launch Tuesday.');
+  await home.locator('.project-source-new').getByRole('button', { name: 'Add source' }).click();
+  await expect(home).toContainText('Project source fact: launch Tuesday.');
+
+  await page.getByLabel('Search projects, threads, and messages').fill('Launch');
+  await expect(page.locator('.project-results')).toContainText('Launch brief');
+  await page.getByLabel('Search projects, threads, and messages').fill('');
+
+  await home.getByRole('button', { name: 'New thread' }).click();
+  await expect(page.locator('.model-trigger-name')).toHaveText('mock-gateway');
+  await page.getByLabel('Instructions').fill('Thread rule: use exact numbers.');
+  await page.getByLabel('Instructions').blur();
+  await sendAndWait(page, 'Project context check', 1);
+  const log = await requests(request);
+  const last = log.at(-1);
+  const system = last?.body.messages.find((message: any) => message.role === 'system')?.content as string;
+  expect(system).toContain('Project rule: keep it brief.');
+  expect(system).toContain('Thread rule: use exact numbers.');
+  expect(system).toContain('Project source fact: launch Tuesday.');
+  expect(system.indexOf('Project rule')).toBeLessThan(system.indexOf('Thread rule'));
+  expect(system.indexOf('Thread rule')).toBeLessThan(system.indexOf('Project source fact'));
+  expect(last?.body.model).toBe('mock-gateway');
+
+  await page.locator('.project-link').click();
+  await expect(home).toBeVisible();
+  await home.getByRole('button', { name: 'Delete project', exact: true }).click();
+  await expect(page.locator('.project-home')).toHaveCount(0);
+  const kept = page.locator('.thread-row').first();
+  await expect(kept).toBeVisible();
+  await kept.click();
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  expect(errors).toEqual([]);
+});
+
+test('temporary chat stays memory-only, is excluded from search, and disappears after reload', async ({ page }) => {
+  const errors = trackErrors(page);
+  page.on('dialog', (dialog) => void dialog.accept());
+  await setupMock(page);
+  await page.getByRole('button', { name: 'New thread options' }).click();
+  await page.getByRole('menuitem', { name: 'New temporary chat' }).click();
+  await expect(page.locator('.temporary-pill')).toBeVisible();
+  await expect(page.locator('.temporary-notice')).toContainText('Not saved');
+  await sendAndWait(page, 'Temporary memory hello', 1);
+  const after = await idbCounts(page);
+  expect(after.threads).toBe(0);
+  expect(after.nodes).toBe(0);
+  expect(after.references).toBe(0);
+  expect(after.artifacts).toBe(0);
+  expect(after.artifactVersions).toBe(0);
+  await page.getByLabel('Search projects, threads, and messages').fill('Temporary memory');
+  await expect(page.locator('.thread-list')).not.toContainText('Temporary memory');
+  await page.getByLabel('Search projects, threads, and messages').fill('');
+  await page.reload();
+  await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible();
+  await expect(page.locator('.temporary-pill')).toHaveCount(0);
+  await expect(page.locator('.message-user')).toHaveCount(0);
+  expect((await idbCounts(page)).threads).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test('artifacts render safely, save and restore versions, and delete with their thread', async ({ page }) => {
+  const errors = trackErrors(page);
+  const external: string[] = [];
+  page.on('dialog', (dialog) => void dialog.accept());
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (!['http:', 'https:'].includes(url.protocol)) return;
+    if (!['127.0.0.1', 'localhost'].includes(url.hostname)) external.push(request.url());
+  });
+  await setupMock(page);
+  await sendAndWait(page, 'artifact-html please', 1);
+  const codeBlock = page.locator('.message-assistant .code-block').last();
+  await codeBlock.getByRole('button', { name: 'Open as artifact' }).click();
+  const panel = page.locator('.artifact-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.getByLabel('Artifact title')).toHaveValue('HTML artifact');
+  const frameLocator = panel.locator('iframe.artifact-preview-frame');
+  await expect(frameLocator).toHaveAttribute('sandbox', '');
+  await expect(frameLocator).toHaveAttribute('title', 'HTML artifact preview');
+  await expect(frameLocator).toHaveAttribute('src', /^blob:/);
+  const child = frameLocator.contentFrame();
+  await expect(child.locator('#artifact-safe')).toHaveText('Hello artifact');
+  const frame = page.frames().find((candidate) => candidate.url().startsWith('blob:'));
+  expect(frame).toBeTruthy();
+  const safety = await frame!.evaluate(() => ({
+    scriptRan: (document.body as HTMLElement).dataset.scriptRan || null,
+    scripts: document.querySelectorAll('script').length,
+    forms: document.querySelectorAll('form').length,
+    remoteImages: Array.from(document.images).filter((image) => !image.src.startsWith('data:')).length,
+  }));
+  expect(safety).toEqual({ scriptRan: null, scripts: 0, forms: 0, remoteImages: 0 });
+
+  await panel.getByRole('button', { name: 'Source' }).click();
+  await panel.getByLabel('Artifact source').fill('<div style="color: rgb(0, 113, 227)"><h2>Edited artifact</h2></div>');
+  await panel.getByRole('button', { name: 'Save new version' }).click();
+  await expect(panel.locator('.version-row')).toHaveCount(2);
+  await expect(panel.locator('.version-row').first()).toContainText('Version 2');
+  await panel.getByRole('button', { name: 'Restore version 1' }).click();
+  await expect(panel.locator('.version-row')).toHaveCount(3);
+  await expect(panel.locator('.version-row').first()).toContainText('Version 3');
+  await expect(panel.locator('.version-row').first()).toContainText('Restored');
+  await panel.getByRole('button', { name: 'Preview' }).click();
+  await expect(panel.locator('iframe.artifact-preview-frame')).toBeVisible();
+  await panel.getByRole('button', { name: 'Delete artifact' }).click();
+  await expect(panel).toHaveCount(0);
+  let counts = await idbCounts(page);
+  expect(counts.artifacts).toBe(0);
+  expect(counts.artifactVersions).toBe(0);
+
+  await codeBlock.getByRole('button', { name: 'Open as artifact' }).click();
+  await expect(panel).toBeVisible();
+  counts = await idbCounts(page);
+  expect(counts.artifacts).toBe(1);
+  expect(counts.artifactVersions).toBe(1);
+  await page.locator('.thread-row.is-active .thread-more').click();
+  await page.getByRole('menuitem', { name: 'Delete' }).click();
+  await expect(page.locator('.message-assistant')).toHaveCount(0);
+  counts = await idbCounts(page);
+  expect(counts.artifacts).toBe(0);
+  expect(counts.artifactVersions).toBe(0);
+  expect(external).toEqual([]);
+  expect(errors.filter((error) => !error.includes("because the document's frame is sandboxed"))).toEqual([]);
+});
+
+test('share links are read-only in a fresh browser, reject bad payloads, and save only on request', async ({ page, browser }) => {
+  const errors = trackErrors(page);
+  await setupMock(page);
+  await sendAndWait(page, 'Share this snapshot', 1);
+  await page.locator('.thread-row.is-active .thread-more').click();
+  await page.getByRole('menuitem', { name: 'Share' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Share a read-only snapshot' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.share-preview-message')).toHaveCount(2);
+  await expect(dialog.getByLabel('Include reasoning')).not.toBeChecked();
+  await expect(dialog.getByLabel('Include artifacts')).not.toBeChecked();
+  await expect(dialog.getByLabel('Share link')).toBeVisible();
+  const link = await dialog.getByLabel('Share link').inputValue();
+  expect(link).toContain('#/s/');
+  expect(link.length).toBeLessThanOrEqual(24000);
+  await dialog.getByRole('button', { name: 'Copy link' }).click();
+  await expect(page.locator('.toast').last()).toContainText('Share link copied');
+
+  const context = await browser.newContext();
+  const shared = await context.newPage();
+  const sharedErrors = trackErrors(shared);
+  const sent: string[] = [];
+  shared.on('request', (request) => sent.push(request.url()));
+  await shared.goto(link);
+  await expect(shared.locator('.share-view')).toBeVisible();
+  await expect(shared.locator('.share-readonly')).toContainText('Read-only snapshot');
+  await expect(shared.locator('.share-message')).toHaveCount(2);
+  await expect(shared.locator('.share-message-user')).toContainText('Share this snapshot');
+  await expect(shared.locator('.share-message-assistant')).toContainText('END_OF_MOCK');
+  expect(sent.some((url) => url.includes('#/s/'))).toBe(false);
+  expect((await idbCounts(shared)).threads).toBe(0);
+  await shared.getByRole('button', { name: 'Save a copy' }).click();
+  await expect(shared.locator('.topbar-thread-title')).toContainText('shared copy');
+  const saved = await idbCounts(shared);
+  expect(saved.threads).toBe(1);
+  expect(saved.nodes).toBe(2);
+
+  const base = page.url().split('#')[0];
+  await shared.goto(base + '#/s/not-valid!!!');
+  await expect(shared.locator('.share-error')).toContainText('damaged or truncated');
+  await shared.goto(base + '#/s/' + 'A'.repeat(24001));
+  await expect(shared.locator('.share-error')).toContainText('too large');
+  expect(sharedErrors).toEqual([]);
+  expect(errors).toEqual([]);
+  await context.close();
 });

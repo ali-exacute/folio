@@ -1,5 +1,5 @@
 import { Command } from 'cmdk';
-import { BookOpen, Database, Keyboard, Layers, MessageSquarePlus, Moon, PanelRight, Search, Settings2, Sparkles, Sun } from 'lucide-react';
+import { BookOpen, Clock, Database, FolderKanban, Keyboard, Layers, MessageSquarePlus, Moon, PanelRight, Search, Settings2, Sparkles, Sun } from 'lucide-react';
 import { Modal } from '../../components/Modal';
 import { useApp } from '../../store/app';
 import { copyText } from '../../lib/ui/clipboard';
@@ -15,6 +15,10 @@ export function CommandPalette() {
   const activeWorkspaceId = useApp((state) => state.activeWorkspaceId);
   const workspaces = useApp((state) => state.workspaces);
   const newThread = useApp((state) => state.newThread);
+  const newTemporaryThread = useApp((state) => state.newTemporaryThread);
+  const projects = useApp((state) => state.projects);
+  const openProject = useApp((state) => state.openProject);
+  const createProject = useApp((state) => state.createProject);
   const openThread = useApp((state) => state.openThread);
   const openSettings = useApp((state) => state.openSettings);
   const openModelPicker = useApp((state) => state.openModelPicker);
@@ -26,7 +30,7 @@ export function CommandPalette() {
 
   const activeThread = activeThreadId ? threads.find((thread) => thread.id === activeThreadId) : null;
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId) || workspaces[0] || null;
-  const sortedThreads = [...threads].filter((thread) => !thread.archived).sort((a, b) => b.updatedAt - a.updatedAt);
+  const sortedThreads = [...threads].filter((thread) => !thread.archived && !thread.temporary).sort((a, b) => b.updatedAt - a.updatedAt);
 
   const close = () => setOpen(false);
   const run = (fn: () => void | Promise<void>) => () => { close(); void fn(); };
@@ -48,6 +52,8 @@ export function CommandPalette() {
           <Command.Empty>No matches.</Command.Empty>
           <Command.Group heading="Actions">
             <Command.Item value="new thread start chat" onSelect={run(newThread)}><MessageSquarePlus size={16} /><span>New thread</span><kbd>Ctrl Shift O</kbd></Command.Item>
+            <Command.Item value="new temporary chat memory only" onSelect={run(newTemporaryThread)}><Clock size={16} /><span>New temporary chat</span></Command.Item>
+            <Command.Item value="new project instructions sources" onSelect={run(async () => { await createProject({ name: 'New project' }); })}><FolderKanban size={16} /><span>New project</span></Command.Item>
             <Command.Item value="new workspace project folder" onSelect={run(() => openWorkspaceEditor(null))}><Layers size={16} /><span>New workspace</span></Command.Item>
             {activeWorkspace ? <Command.Item value="workspace settings project instructions" onSelect={run(() => openWorkspaceEditor(activeWorkspace.id))}><Layers size={16} /><span>Workspace settings</span></Command.Item> : null}
             <Command.Item value="choose model picker" onSelect={run(openModelPicker)}><Settings2 size={16} /><span>Choose a model</span></Command.Item>
@@ -60,6 +66,11 @@ export function CommandPalette() {
             {activeThread ? <Command.Item value="copy transcript markdown" onSelect={run(copyTranscript)}><BookOpen size={16} /><span>Copy transcript as Markdown</span></Command.Item> : null}
             <Command.Item value="keyboard shortcuts help" onSelect={run(() => setShortcutsOpen(true))}><Keyboard size={16} /><span>Keyboard shortcuts</span></Command.Item>
           </Command.Group>
+          {projects.length ? (
+            <Command.Group heading="Projects">
+              {projects.map((project) => <Command.Item key={project.id} value={project.name + ' project ' + project.id} onSelect={run(() => openProject(project.id))}><FolderKanban size={16} /><span>{project.name}</span></Command.Item>)}
+            </Command.Group>
+          ) : null}
           <Command.Group heading="Threads">
             {sortedThreads.map((thread) => (
               <Command.Item key={thread.id} value={thread.title + ' ' + thread.id} onSelect={run(() => openThread(thread.id))}>

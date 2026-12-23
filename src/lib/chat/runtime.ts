@@ -1,4 +1,4 @@
-import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Thread, Workspace } from '../../types';
+import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Project, Thread, Workspace } from '../../types';
 import { DEFAULT_WORKSPACE_ID, defaultGeneration } from '../constants';
 import { useApp } from '../../store/app';
 import { getPath, hasStreamingNode } from './tree';
@@ -6,9 +6,10 @@ import { uid, splitModelProfileKey } from '../id';
 import { titleFromText } from '../text';
 import { estimateContext, estimateImageTokens, estimateTokens } from '../tokens';
 import { getAttachments } from '../storage/db';
-import { buildProviderMessages, composeBaseInstructions, composeSystemPrompt, modelSnapshotFor, needsAuthKey, resolveThreadSkills } from './request';
+import { buildProviderMessages, composeThreadContext, modelSnapshotFor, needsAuthKey, resolveThreadSkills } from './request';
 import { getAdapter, ProviderError, redactHeaders, type ChatInput, type ProviderMessage } from '../providers';
 import { isAbortError } from '../providers/errors';
+import { isSensitiveQueryKey } from '../providers/url';
 import { registerRun, unregisterRun, abortRun, abortThreadRuns } from './runRegistry';
 import { maybeGenerateThreadTitle } from './title';
 
@@ -44,6 +45,10 @@ function pathHasStreaming(state: ReturnType<typeof useApp.getState>, threadId: s
 function workspaceForThread(thread: Thread | null | undefined, workspaces: Workspace[], activeWorkspaceId: string | null): Workspace | null {
   if (thread) return workspaces.find((workspace) => workspace.id === (thread.workspaceId || DEFAULT_WORKSPACE_ID)) || workspaces[0] || null;
   return workspaces.find((workspace) => workspace.id === activeWorkspaceId) || workspaces.find((workspace) => workspace.id === DEFAULT_WORKSPACE_ID) || workspaces[0] || null;
+}
+
+function projectForThread(thread: Thread | null | undefined, projects: Project[]): Project | null {
+  return thread?.projectId ? projects.find((project) => project.id === thread.projectId) || null : null;
 }
 
 export interface AttachmentBudgetInfo {
@@ -137,7 +142,7 @@ export async function sendMessage(threadId: string | null, text: string, attachm
     state.pushToast('This model is marked as text-only. Remove the image, mark it vision-capable in the inspector, or choose a vision model.', 'error');
     return false;
   }
-  const references = thread ? state.references.filter((reference) => reference.threadId === thread?.id) : [];
+  const project = projectForThread(thread, state.projects);
   const path = getPath(state.nodes, parentId);
   const settings = { ...(thread?.generation ?? defaultGeneration()), ...(options.generation || {}) };
   let activeSkills: LoadedSkill[] = [];
@@ -151,8 +156,9 @@ export async function sendMessage(threadId: string | null, text: string, attachm
     activeSkills = resolved.skills;
   }
   const attachmentInfo = await attachmentInfoForPath(path, newAttachments);
+  const context = thread ? composeThreadContext({ thread, references: state.references, skills: activeSkills, workspace, project }) : null;
   const estimate = estimateContext({
-    systemPrompt: composeBaseInstructions(thread ?? null, activeSkills, workspace), references, path, profile, settings, attachmentInfo,
+    systemPrompt: context?.instructions || '', references: context?.references || [], path, profile, settings, attachmentInfo,
   });
   const added = addedTokens(text, newAttachments, attachmentInfo);
   if (estimate.known && estimate.remaining !== undefined && estimate.remaining - added < 0) {
@@ -223,7 +229,7 @@ export async function sendCompare(threadId: string | null, text: string, attachm
     return false;
   }
   const parentId = thread ? thread.activeLeafId : null;
-  const references = thread ? state.references.filter((reference) => reference.threadId === thread?.id) : [];
+  const project = projectForThread(thread, state.projects);
   const path = getPath(state.nodes, parentId);
   const settings = { ...(thread?.generation ?? defaultGeneration()), ...(generation || {}) };
   const workspace = workspaceForThread(thread, state.workspaces, state.activeWorkspaceId);
@@ -240,7 +246,8 @@ export async function sendCompare(threadId: string | null, text: string, attachm
   const attachmentInfo = await attachmentInfoForPath(path, newAttachments);
   const added = addedTokens(text, newAttachments, attachmentInfo);
   for (const item of profiles) {
-    const estimate = estimateContext({ systemPrompt: composeBaseInstructions(thread ?? null, activeSkills, workspace), references, path, profile: item.profile, settings, attachmentInfo });
+    const context = thread ? composeThreadContext({ thread, references: state.references, skills: activeSkills, workspace, project }) : null;
+    const estimate = estimateContext({ systemPrompt: context?.instructions || '', references: context?.references || [], path, profile: item.profile, settings, attachmentInfo });
     if (estimate.known && estimate.remaining !== undefined && estimate.remaining - added < 0) {
       state.setInspectorOpen(true);
       state.pushToast(item.profile.modelId + ' would exceed its context window for this prompt. Reduce the history, references, or output reserve, or remove that model from the comparison.', 'error');
@@ -333,8 +340,9 @@ async function runAssistant(nodeId: string): Promise<void> {
 
   try {
     const path = getPath(initial.nodes, node.parentId);
-    const references = runtimeState.references.filter((reference) => reference.threadId === thread.id);
-    const systemPrompt = composeSystemPrompt(thread, references, resolvedSkills.skills, workspace);
+    const project = projectForThread(thread, runtimeState.projects);
+    const context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
+    const systemPrompt = context.systemPrompt;
     const settings = node.settingsSnapshot || thread.generation;
     let messages: ProviderMessage[];
     try { messages = await buildProviderMessages(path); } catch (error) { flush('error', errorText(error)); return; }
@@ -457,7 +465,7 @@ function redactPreviewUrl(url: string, extraQuery: Record<string, string>): stri
     const target = new URL(url);
     const extraKeys = new Set(Object.keys(extraQuery));
     for (const key of Array.from(new Set([...target.searchParams.keys(), ...extraKeys]))) {
-      if (extraKeys.has(key) || /(^|[-_])(key|token|secret|auth|signature|sig|password)([-_]|$)/i.test(key)) target.searchParams.set(key, '••••');
+      if (extraKeys.has(key) || isSensitiveQueryKey(key)) target.searchParams.set(key, '••••');
     }
     return target.toString();
   } catch { return url; }
@@ -483,11 +491,12 @@ export async function previewRequest(threadId: string, modelKey?: string | null)
   if (!connection) return null;
   const path = getPath(state.nodes, thread.activeLeafId);
   const messages = await buildProviderMessages(path);
-  const references = state.references.filter((reference) => reference.threadId === thread.id);
+  const project = projectForThread(thread, state.projects);
+  const context = composeThreadContext({ thread, references: state.references, skills: resolvedSkills.skills, workspace, project });
   const secret = state.secrets[connection.id] || { apiKey: '', headers: {} };
   const input: ChatInput = {
     connection, secret, modelId: profile.modelId,
-    profile, messages, systemPrompt: composeSystemPrompt(thread, references, resolvedSkills.skills, workspace), settings: thread.generation,
+    profile, messages, systemPrompt: context.systemPrompt, settings: thread.generation,
   };
   const request = getAdapter(connection.protocol).buildRequest(input);
   return {
