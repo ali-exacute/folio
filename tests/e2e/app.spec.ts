@@ -423,6 +423,7 @@ test('workspaces scope threads, apply their instructions and default model, and 
   await dialog.getByLabel('Workspace instructions').fill('Always answer in British English.');
   await dialog.getByLabel('Default model for new threads').selectOption({ label: 'mock-fast' });
   await dialog.getByRole('button', { name: 'Create workspace' }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Switch workspace: Client work' })).toBeVisible();
   await expect(page.locator('.composer-model')).toHaveText('mock-fast');
 
@@ -440,6 +441,7 @@ test('workspaces scope threads, apply their instructions and default model, and 
   const folderDialog = page.getByRole('dialog', { name: 'New folder' });
   await folderDialog.getByLabel('Folder name').fill('Drafts');
   await folderDialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(folderDialog).toHaveCount(0);
   await expect(page.locator('.folder-toggle').filter({ hasText: 'Drafts' })).toBeVisible();
 
   await page.locator('.thread-row').first().getByRole('button', { name: /Actions for/ }).click();
@@ -447,6 +449,7 @@ test('workspaces scope threads, apply their instructions and default model, and 
   const moveDialog = page.getByRole('dialog', { name: 'Move thread' });
   await moveDialog.getByLabel('Folder').selectOption({ label: 'Drafts' });
   await moveDialog.getByRole('button', { name: 'Move thread' }).click();
+  await expect(moveDialog).toHaveCount(0);
   await expect(page.locator('.folder-group').filter({ hasText: 'Drafts' }).locator('.thread-row')).toHaveCount(1);
 
   await page.getByRole('button', { name: 'Switch workspace: Client work' }).click();
@@ -479,6 +482,7 @@ test('a workspace default skill is inherited by new threads', async ({ page, req
   expect((await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''))).toEqual([]);
   await dialog.getByRole('checkbox', { name: /style-guide/ }).check();
   await dialog.getByRole('button', { name: 'Save workspace' }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(page.locator('.skills-strip')).toContainText('style-guide');
 
   const area = page.locator('textarea[aria-label="Message"]');
@@ -643,6 +647,7 @@ test('references, prompt variables, and compare mode', async ({ page, request })
   await dialog.locator('label.field').filter({ hasText: 'Title' }).locator('input').fill('Project brief');
   await dialog.locator('label.field').filter({ hasText: 'Text' }).locator('textarea').fill('The secret word is marigold.');
   await dialog.getByRole('button', { name: 'Save reference' }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(page.locator('.ref-row')).toContainText('Project brief');
   await sendAndWait(page, 'Use the reference', 2);
   let log = await requests(request);
@@ -657,6 +662,7 @@ test('references, prompt variables, and compare mode', async ({ page, request })
   await dialog.locator('label.field').filter({ hasText: 'Title' }).locator('input').fill('Explain');
   await dialog.locator('label.field').filter({ hasText: 'Prompt' }).locator('textarea').fill('Explain {{topic}} briefly.');
   await dialog.getByRole('button', { name: 'Save prompt' }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(page.locator('.prompt-row')).toContainText('Explain');
   await page.getByRole('button', { name: 'Back to workspace' }).click();
   const area = page.locator('textarea[aria-label="Message"]');
@@ -701,6 +707,7 @@ test('backup via clipboard, erase, and import replace the workspace', async ({ p
   const folderDialog = page.getByRole('dialog', { name: 'New folder' });
   await folderDialog.getByLabel('Folder name').fill('Backup folder');
   await folderDialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(folderDialog).toHaveCount(0);
   await expect(page.locator('.folder-toggle').filter({ hasText: 'Backup folder' })).toBeVisible();
   await openSettings(page);
   await goSettings(page, 'Data & privacy');
