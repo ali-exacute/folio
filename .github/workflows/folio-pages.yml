@@ -3,10 +3,6 @@ name: Deploy Folio to GitHub Pages
 on:
   push:
     branches: [main]
-    paths:
-      - 'folio/**'
-      - '.github/workflows/folio-pages.yml'
-      - '.github/workflows/folio-ci.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,24 +23,19 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: folio/package-lock.json
+          cache-dependency-path: package-lock.json
       - name: Install dependencies
-        working-directory: folio
         run: npm ci
       - name: Type-check, unit test, and build
-        working-directory: folio
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}
           VITE_GITHUB_BRANCH: ${{ github.ref_name }}
         run: npm run check
       - name: Install Chromium for Playwright
-        working-directory: folio
         run: npx playwright install --with-deps chromium
       - name: Run browser tests
-        working-directory: folio
         run: npm run test:e2e
       - name: Verify the production build under a repository subpath
-        working-directory: folio
         env:
           VITE_GITHUB_REPO: ${{ github.repository }}
           VITE_GITHUB_BRANCH: ${{ github.ref_name }}
@@ -54,7 +45,7 @@ jobs:
       - name: Upload the static artifact
         uses: actions/upload-pages-artifact@v5
         with:
-          path: folio/dist
+          path: dist
 
   deploy:
     needs: build

@@ -23,14 +23,14 @@ A quiet, clipboard-first AI workspace for your own API keys and endpoints. Stati
 
 ## Use it on GitHub Pages
 
-The repository root contains the existing reference apps, so the Pages workflow builds only the new `folio/` folder.
+The repository root is the Folio app, so the workflows build and test it directly.
 
 1. Push this repository to GitHub on the `main` branch.
 2. Open **Settings → Pages** and set **Build and deployment → Source** to **GitHub Actions**.
-3. Run the **Deploy Folio to GitHub Pages** workflow, or push a change under `folio/`. The included workflow is `.github/workflows/folio-pages.yml`.
+3. Run the **Deploy Folio to GitHub Pages** workflow, or push to `main`. The included workflow is `.github/workflows/folio-pages.yml`.
 4. Open the published `https://<user>.github.io/<repo>/` URL.
 
-The app uses relative asset paths, so it works at a user-site root or a project subpath. There is no build secret. The build output is `folio/dist/`. The build also copies the web manifest and locally generated icons and emits `dist/sw.js`, a precache service worker keyed to the build's contents; there is no extra workflow step.
+The app uses relative asset paths, so it works at a user-site root or a project subpath. There is no build secret. The build output is `dist/`. The build also copies the web manifest and locally generated icons and emits `dist/sw.js`, a precache service worker keyed to the build's contents; there is no extra workflow step.
 
 The Pages workflow runs the checks before deploying: type-checking, unit tests, Playwright browser tests, and the production build under a repository subpath. A separate **Check Folio** workflow runs the same checks for pushes and pull requests.
 
@@ -110,7 +110,6 @@ No browser test can reproduce Horizon's clipboard bridge exactly. The repository
 Requires Node 24, which is pinned in `.nvmrc` and used by CI. The dependency tree also supports Node 22.12+ or 26+.
 
 ```powershell
-cd folio
 npm install
 npm run dev
 ```
@@ -161,39 +160,38 @@ Run these in the real Horizon session, because the local browser cannot reproduc
 ## Project shape
 
 ```text
-folio/
-  src/
-    components/           modal, Markdown, attachment view, toasts, PWA notice
-    features/
-      connections/        connection editor and model picker
-      chat/               sidebar, top bar, messages, composer, compare
-      inspector/          context budget, references, generation, activity
-      projects/           project home, instructions, sources, threads
-      artifacts/          static HTML/SVG sanitizer, preview, version history
-      share/              deflate/base64url codec, share dialog, read-only view
-      prompts/            prompt library
-      settings/           settings sections and install card
-      backup/             clipboard backup, import, erase
-      palette/            command palette
-      shortcuts/          shortcut sheet
-      compare/            compare-model picker
-    lib/
-      providers/          three protocol adapters, URL/auth rules, SSE, transport
-      storage/            Dexie schema, secrets, backups, attachment cache
-      chat/               tree helpers, request preparation, runtime, export
-      clipboard/          paste classification
-      images/             decode, validate, resize, encode
-      ui/                 copy fallback
-      pwa.ts              install prompt, service-worker registration, update state
-    store/                Zustand state and persistence actions
-    styles/               Luminous Glass tokens and layout
-  scripts/                local PWA icon generator
-  tests/unit/             Vitest
-  tests/e2e/              Playwright, mock provider, subpath smoke
-  public/                 theme boot script, favicon, manifest, icons, .nojekyll
+src/
+  components/           modal, Markdown, attachment view, toasts, PWA notice
+  features/
+    connections/        connection editor and model picker
+    chat/               sidebar, top bar, messages, composer, compare
+    inspector/          context budget, references, generation, activity
+    projects/           project home, instructions, sources, threads
+    artifacts/          static HTML/SVG sanitizer, preview, version history
+    share/              deflate/base64url codec, share dialog, read-only view
+    prompts/            prompt library
+    settings/           settings sections and install card
+    backup/             clipboard backup, import, erase
+    palette/            command palette
+    shortcuts/          shortcut sheet
+    compare/            compare-model picker
+  lib/
+    providers/          three protocol adapters, URL/auth rules, SSE, transport
+    storage/            Dexie schema, secrets, backups, attachment cache
+    chat/               tree helpers, request preparation, runtime, export
+    clipboard/          paste classification
+    images/             decode, validate, resize, encode
+    ui/                 copy fallback
+    pwa.ts              install prompt, service-worker registration, update state
+  store/                Zustand state and persistence actions
+  styles/               Luminous Glass tokens and layout
+scripts/                local PWA icon generator
+tests/unit/             Vitest
+tests/e2e/              Playwright, mock provider, subpath smoke
+public/                 theme boot script, favicon, manifest, icons, .nojekyll
 ```
 
-The production build writes `dist/sw.js` from the current output; it is generated, not checked in. The root `.github/workflows/` files are the only required additions outside this folder. The two older apps remain untouched as reference material.
+The production build writes `dist/sw.js` from the current output; it is generated, not checked in. The `.github/workflows/` files hold the CI and Pages workflows.
 
 ## Non-goals and honest limits
 

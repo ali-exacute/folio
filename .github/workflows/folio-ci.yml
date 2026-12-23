@@ -3,13 +3,7 @@ name: Check Folio
 on:
   push:
     branches: [main]
-    paths:
-      - 'folio/**'
-      - '.github/workflows/folio-ci.yml'
   pull_request:
-    paths:
-      - 'folio/**'
-      - '.github/workflows/folio-ci.yml'
 
 permissions:
   contents: read
@@ -25,12 +19,10 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: folio/package-lock.json
+          cache-dependency-path: package-lock.json
       - name: Install dependencies
-        working-directory: folio
         run: npm ci
       - name: Type-check, unit test, and build
-        working-directory: folio
         run: npm run check
 
   e2e:
@@ -43,16 +35,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: folio/package-lock.json
+          cache-dependency-path: package-lock.json
       - name: Install dependencies
-        working-directory: folio
         run: npm ci
       - name: Install Chromium for Playwright
-        working-directory: folio
         run: npx playwright install --with-deps chromium
       - name: Run browser tests
-        working-directory: folio
         run: npm run test:e2e
       - name: Verify the production build under a repository subpath
-        working-directory: folio
         run: npm run test:subpath
