@@ -1,0 +1,30 @@
+# Dependencies
+node_modules/
+
+# Build output and caches
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tests
+coverage/
+playwright-report/
+test-results/
+tests/e2e/shots/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local tooling and OS/editor clutter
+.ptc-repl-*
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

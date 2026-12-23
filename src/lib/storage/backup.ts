@@ -1,0 +1,162 @@
+import { z } from 'zod';
+import type { Attachment, Connection, Folder, MessageNode, ModelProfile, Prompt, Reference, SecretRecord, Thread, Workspace } from '../../types';
+import { BACKUP_VERSION } from '../constants';
+import { clearPersistenceTimers, useApp } from '../../store/app';
+import { abortAllRuns } from '../chat/runRegistry';
+import { getAttachments, replaceAllData } from './db';
+import { clearAttachmentCache } from './attachmentCache';
+import { clearSessionSecrets, setSessionSecret } from './secrets';
+import { dataUrlToBlob } from '../clipboard/paste';
+import { readFileAsDataUrl } from '../images/process';
+
+export interface BackupAttachment {
+  id: string; kind: 'image' | 'text'; name: string; mime: string; size: number;
+  width?: number; height?: number; createdAt: number; dataUrl: string;
+}
+
+export interface BackupPayload {
+  app: 'folio';
+  version: number;
+  exportedAt: string;
+  threads: Thread[];
+  nodes: MessageNode[];
+  references: Reference[];
+  prompts: Prompt[];
+  workspaces?: Workspace[];
+  folders?: Folder[];
+  connections: Connection[];
+  models: ModelProfile[];
+  secrets?: Record<string, SecretRecord>;
+  attachments?: BackupAttachment[];
+}
+
+const secretSchema = z.object({ apiKey: z.string(), headers: z.record(z.string(), z.string()) }).passthrough();
+const threadSchema = z.object({
+  id: z.string(), title: z.string(), createdAt: z.number(), updatedAt: z.number(), pinned: z.boolean(), archived: z.boolean(),
+  activeLeafId: z.string().nullable(), systemPrompt: z.string(), currentModelKey: z.string().nullable(), draft: z.string(),
+  generation: z.object({ temperature: z.number(), topP: z.number(), maxTokens: z.number().optional(), reasoningEffort: z.enum(['auto', 'low', 'medium', 'high']), stream: z.boolean() }).passthrough(),
+}).passthrough();
+const nodeSchema = z.object({
+  id: z.string(), threadId: z.string(), parentId: z.string().nullable(), role: z.enum(['user', 'assistant']), text: z.string(),
+  reasoning: z.string().optional(), attachments: z.array(z.string()), status: z.enum(['complete', 'streaming', 'error', 'stopped']),
+  error: z.string().optional(), createdAt: z.number(), updatedAt: z.number(),
+}).passthrough();
+const referenceSchema = z.object({ id: z.string(), threadId: z.string(), title: z.string(), text: z.string(), enabled: z.boolean(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
+const promptSchema = z.object({ id: z.string(), title: z.string(), body: z.string(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
+const workspaceSchema = z.object({
+  id: z.string(), name: z.string(), instructions: z.string(), defaultModelKey: z.string().nullable(),
+  skillSlugs: z.array(z.string()), createdAt: z.number(), updatedAt: z.number(),
+}).passthrough();
+const folderSchema = z.object({ id: z.string(), workspaceId: z.string(), name: z.string(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
+const connectionSchema = z.object({
+  id: z.string(), name: z.string(), protocol: z.enum(['openai', 'anthropic', 'gemini']), baseUrl: z.string(),
+  auth: z.enum(['bearer', 'x-api-key', 'x-goog-api-key', 'api-key', 'custom', 'none']), authHeaderName: z.string(),
+  extraQuery: z.record(z.string(), z.string()), modelsPath: z.string(), rememberKey: z.boolean(), createdAt: z.number(), updatedAt: z.number(),
+}).passthrough();
+const modelSchema = z.object({
+  key: z.string(), connectionId: z.string(), modelId: z.string(), contextWindow: z.number().optional(), maxOutput: z.number().optional(),
+  vision: z.boolean().optional(), reasoning: z.boolean().optional(), inputPrice: z.number().optional(), outputPrice: z.number().optional(), updatedAt: z.number(),
+}).passthrough();
+const attachmentSchema = z.object({
+  id: z.string(), kind: z.enum(['image', 'text']), name: z.string(), mime: z.string(), size: z.number(),
+  width: z.number().optional(), height: z.number().optional(), createdAt: z.number(), dataUrl: z.string(),
+}).passthrough();
+
+export const backupSchema = z.object({
+  app: z.literal('folio'), version: z.union([z.literal(1), z.literal(2)]), exportedAt: z.string(),
+  threads: z.array(threadSchema), nodes: z.array(nodeSchema), references: z.array(referenceSchema), prompts: z.array(promptSchema),
+  workspaces: z.array(workspaceSchema).optional(), folders: z.array(folderSchema).optional(),
+  connections: z.array(connectionSchema), models: z.array(modelSchema),
+  secrets: z.record(z.string(), secretSchema).optional(), attachments: z.array(attachmentSchema).optional(),
+}).passthrough();
+
+export async function buildBackup(options: { includeSecrets: boolean; includeImages: boolean }): Promise<BackupPayload> {
+  const state = useApp.getState();
+  const allNodes = Object.values(state.nodes);
+  const ids = Array.from(new Set(allNodes.flatMap((node) => node.attachments)));
+  const allAttachments = ids.length ? await getAttachments(ids) : [];
+  const includedAttachments = allAttachments.filter((attachment) => attachment.kind === 'text' || options.includeImages);
+  const includedIds = new Set(includedAttachments.map((attachment) => attachment.id));
+  const nodes = allNodes.map((node) => {
+    const attachments = node.attachments.filter((id) => includedIds.has(id));
+    return attachments.length === node.attachments.length ? node : { ...node, attachments };
+  });
+  const sensitiveQuery = /(^|[-_])(key|token|secret|auth|signature|sig|password)([-_]|$)/i;
+  const connections = state.connections.map((connection) => {
+    if (options.includeSecrets) return connection;
+    const extraQuery = Object.fromEntries(Object.entries(connection.extraQuery || {}).filter(([key]) => !sensitiveQuery.test(key)));
+    return { ...connection, extraQuery };
+  });
+  const payload: BackupPayload = {
+    app: 'folio', version: BACKUP_VERSION, exportedAt: new Date().toISOString(),
+    threads: state.threads, nodes, references: state.references, prompts: state.prompts,
+    workspaces: state.workspaces, folders: state.folders,
+    connections, models: Object.values(state.models),
+  };
+  if (options.includeSecrets) payload.secrets = { ...state.secrets };
+  if (includedAttachments.length) {
+    payload.attachments = await Promise.all(includedAttachments.map(async (attachment) => ({
+      id: attachment.id, kind: attachment.kind, name: attachment.name, mime: attachment.mime, size: attachment.size,
+      width: attachment.width, height: attachment.height, createdAt: attachment.createdAt, dataUrl: await readFileAsDataUrl(attachment.blob),
+    })));
+  }
+  return payload;
+}
+
+export function parseBackup(text: string): { ok: true; payload: BackupPayload; counts: { threads: number; messages: number; prompts: number; connections: number; images: number } } | { ok: false; error: string } {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { return { ok: false, error: 'That is not valid JSON. Paste the whole backup text.' }; }
+  const result = backupSchema.safeParse(raw);
+  if (!result.success) return { ok: false, error: 'This does not look like a Folio backup. ' + (result.error.issues[0]?.message || '') };
+  const payload = result.data as BackupPayload;
+  return {
+    ok: true, payload,
+    counts: {
+      threads: payload.threads.length, messages: payload.nodes.length, prompts: payload.prompts.length,
+      connections: payload.connections.length, images: payload.attachments?.filter((item) => item.kind === 'image').length || 0,
+    },
+  };
+}
+
+export async function applyBackup(payload: BackupPayload): Promise<void> {
+  const attachments: Attachment[] = (payload.attachments || []).map((item) => ({
+    id: item.id, kind: item.kind, name: item.name, mime: item.mime, size: item.size, width: item.width, height: item.height,
+    createdAt: item.createdAt, blob: dataUrlToBlob(item.dataUrl),
+  }));
+  const availableIds = new Set(attachments.map((attachment) => attachment.id));
+  const nodes = payload.nodes.map((node) => {
+    const ids = node.attachments.filter((id) => availableIds.has(id));
+    return ids.length === node.attachments.length ? node : { ...node, attachments: ids };
+  });
+  const persistentSecrets: Array<{ id: string; apiKey: string; headers: Record<string, string> }> = [];
+  const sessionSecrets: Array<[string, SecretRecord]> = [];
+  for (const connection of payload.connections) {
+    const secret = payload.secrets?.[connection.id];
+    if (!secret) continue;
+    if (connection.rememberKey) persistentSecrets.push({ id: connection.id, apiKey: secret.apiKey || '', headers: secret.headers || {} });
+    else sessionSecrets.push([connection.id, { apiKey: secret.apiKey || '', headers: secret.headers || {} }]);
+  }
+  abortAllRuns();
+  clearPersistenceTimers();
+  clearAttachmentCache();
+  useApp.setState({
+    threads: [], nodes: {}, references: [], prompts: [], workspaces: [], folders: [], connections: [], models: {}, modelCache: {},
+    modelLoading: {}, modelErrors: {}, secrets: {}, activeThreadId: null, compareView: null,
+    activeWorkspaceId: null,
+    workspaceEditor: { open: false, workspaceId: null },
+    compareMode: { enabled: false, modelKeys: [] }, modelPickerOpen: false,
+  });
+  try {
+    await replaceAllData({
+      threads: payload.threads, nodes, references: payload.references, prompts: payload.prompts,
+      workspaces: payload.workspaces || [], folders: payload.folders || [],
+      connections: payload.connections, models: payload.models, modelCache: [], attachments, secrets: persistentSecrets,
+    });
+  } catch (error) {
+    await useApp.getState().reloadFromStorage();
+    throw error;
+  }
+  clearSessionSecrets();
+  for (const [connectionId, secret] of sessionSecrets) setSessionSecret(connectionId, secret);
+  await useApp.getState().reloadFromStorage();
+}

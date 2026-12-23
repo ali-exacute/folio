@@ -1,0 +1,940 @@
+import { test, expect, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+
+const MOCK = 'http://127.0.0.1:4188';
+
+function trackErrors(page: Page): string[] {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push('pageerror: ' + error.message));
+  page.on('console', (message) => { if (message.type() === 'error') errors.push('console: ' + message.text()); });
+  return errors;
+}
+
+async function fillConnection(page: Page, options: { preset?: string; name: string; url: string; key?: string; test?: boolean }) {
+  const dialog = page.getByRole('dialog');
+  await dialog.waitFor();
+  if (options.preset) {
+    await dialog.locator('label.field').filter({ hasText: 'Preset' }).locator('select').selectOption(options.preset);
+  }
+  await dialog.locator('label.field').filter({ hasText: 'Connection name' }).locator('input').fill(options.name);
+  await dialog.locator('label.field').filter({ hasText: 'API URL' }).locator('input').fill(options.url);
+  if (options.key !== undefined) {
+    await dialog.locator('label.field').filter({ hasText: 'API key' }).locator('input').fill(options.key);
+  }
+  if (options.test) {
+    await dialog.getByRole('button', { name: 'Test connection' }).click();
+    await expect(dialog.locator('.test-result')).toBeVisible();
+    await expect(dialog.locator('.test-result')).toContainText('Connected');
+  }
+  await dialog.getByRole('button', { name: /Save connection|Save changes/ }).click();
+}
+
+async function pickModel(page: Page, model: string) {
+  const dialog = page.getByRole('dialog', { name: 'Choose a model' });
+  await dialog.waitFor({ timeout: 15000 });
+  await page.locator('.model-row').filter({ hasText: model }).first().click();
+  await dialog.waitFor({ state: 'detached', timeout: 10000 });
+  const back = page.getByRole('button', { name: 'Back to workspace' });
+  if (await back.count()) await back.click();
+  await page.locator('textarea[aria-label="Message"]').waitFor();
+}
+
+async function setupMock(page: Page, options: { test?: boolean; model?: string } = {}) {
+  await page.goto('/');
+  await page.locator('.onboarding .btn-primary').click();
+  await fillConnection(page, { name: 'Mock workspace', url: MOCK + '/v1', key: 'test-key', test: options.test });
+  await pickModel(page, options.model || 'mock-reasoner');
+}
+
+async function sendAndWait(page: Page, text: string, expected: number) {
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill(text);
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(expected, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  await expect(page.locator('.stop-btn')).toHaveCount(0, { timeout: 10000 });
+}
+
+async function waitIdle(page: Page) {
+  await expect(page.locator('.stop-btn')).toHaveCount(0, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown.is-streaming')).toHaveCount(0, { timeout: 20000 });
+}
+
+async function openSettings(page: Page) {
+  await page.getByRole('button', { name: 'Open settings' }).click();
+  await page.locator('.settings-view').waitFor();
+}
+
+async function goSettings(page: Page, label: string) {
+  await page.locator('.settings-nav-item').filter({ hasText: label }).click();
+}
+
+async function dispatchPaste(page: Page, kind: 'mixed' | 'image' | 'text-file') {
+  await page.locator('textarea[aria-label="Message"]').focus();
+  return await page.evaluate(async ({ kind }) => {
+    const dt = new DataTransfer();
+    if (kind === 'text-file') {
+      const file = new File(['# Notes\nThe launch is on Tuesday.'], 'notes.md', { type: 'text/markdown' });
+      dt.items.add(file);
+    } else {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64; canvas.height = 64;
+      const ctx = canvas.getContext('2d');
+      if (ctx) { ctx.fillStyle = '#c94a2e'; ctx.fillRect(0, 0, 64, 64); }
+      const blob = await new Promise<Blob>((resolve) => canvas.toBlob((value) => resolve(value as Blob), 'image/png'));
+      const file = new File([blob], 'pasted.png', { type: 'image/png' });
+      if (kind === 'mixed') dt.setData('text/plain', 'Image note');
+      dt.items.add(file);
+    }
+    const area = document.querySelector('textarea[aria-label="Message"]') as HTMLTextAreaElement;
+    const event = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    area.dispatchEvent(event);
+    return { prevented: event.defaultPrevented };
+  }, { kind });
+}
+
+function isTitleRequest(item: { body: any }): boolean {
+  const body = item.body || {};
+  const openai = Array.isArray(body.messages) && body.messages[0]?.role === 'system' && String(body.messages[0].content || '').startsWith('Folio thread title generator.');
+  const anthropic = typeof body.system === 'string' && body.system.startsWith('Folio thread title generator.');
+  const gemini = Array.isArray(body.systemInstruction?.parts) && String(body.systemInstruction.parts[0]?.text || '').startsWith('Folio thread title generator.');
+  return Boolean(openai || anthropic || gemini);
+}
+
+async function allRequests(request: import('@playwright/test').APIRequestContext) {
+  const response = await request.get(MOCK + '/__requests');
+  return await response.json() as Array<{ url: string; body: any }>;
+}
+
+async function requests(request: import('@playwright/test').APIRequestContext) {
+  return (await allRequests(request)).filter((item) => !isTitleRequest(item));
+}
+
+interface GitHubCall { method: string; path: string; body: any }
+interface GitHubTestState { files: Map<string, string>; calls: GitHubCall[]; nextSha: number }
+
+function githubCors(): Record<string, string> {
+  return { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET, PUT, DELETE, OPTIONS', 'access-control-expose-headers': '*' };
+}
+
+async function mockGitHub(page: Page, state: GitHubTestState) {
+  const respond = async (route: import('@playwright/test').Route, status: number, payload: unknown) => {
+    await route.fulfill({ status, headers: { ...githubCors(), 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+  };
+  await page.route('https://api.github.com/**', async (route) => {
+    const request = route.request();
+    const method = request.method();
+    if (method === 'OPTIONS') { await route.fulfill({ status: 204, headers: githubCors() }); return; }
+    const path = decodeURIComponent(new URL(request.url()).pathname);
+    const body = method === 'GET' ? undefined : request.postDataJSON();
+    state.calls.push({ method, path, body });
+    if (method === 'GET' && path === '/repos/owner/repo') {
+      await respond(route, 200, { full_name: 'owner/repo', default_branch: 'main', permissions: { push: true } });
+      return;
+    }
+    if (method === 'GET' && path === '/repos/owner/repo/contents/skills') {
+      const dirs = Array.from(state.files.keys()).map((file) => {
+        const parts = file.split('/');
+        const dir = parts.slice(0, 2).join('/');
+        return { name: parts[1], path: dir, sha: 'dir-sha', type: 'dir', html_url: 'https://github.com/owner/repo/tree/main/' + dir };
+      });
+      await respond(route, 200, dirs);
+      return;
+    }
+    const prefix = '/repos/owner/repo/contents/';
+    if (path.startsWith(prefix)) {
+      const filePath = path.slice(prefix.length);
+      if (method === 'GET') {
+        const text = state.files.get(filePath);
+        if (text === undefined) { await respond(route, 404, { message: 'Not Found' }); return; }
+        await respond(route, 200, {
+          name: 'SKILL.md', path: filePath, sha: 'sha-' + filePath, type: 'file', size: Buffer.byteLength(text), encoding: 'base64',
+          html_url: 'https://github.com/owner/repo/blob/main/' + filePath, content: Buffer.from(text, 'utf8').toString('base64'),
+        });
+        return;
+      }
+      if (method === 'PUT') {
+        state.files.set(filePath, Buffer.from(body.content, 'base64').toString('utf8'));
+        state.nextSha += 1;
+        await respond(route, 200, { content: { sha: 'new-sha-' + state.nextSha, html_url: 'https://github.com/owner/repo/blob/main/' + filePath } });
+        return;
+      }
+      if (method === 'DELETE') {
+        state.files.delete(filePath);
+        await respond(route, 200, { content: null, commit: { sha: 'deleted' } });
+        return;
+      }
+    }
+    await respond(route, 404, { message: 'Unhandled ' + method + ' ' + path });
+  });
+}
+
+test.beforeEach(async ({ request }) => { await request.post(MOCK + '/__reset'); });
+
+test('first run: connect, stream rich Markdown, persist, and command palette', async ({ page }) => {
+  const errors = trackErrors(page);
+  const external: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (!['127.0.0.1', 'localhost'].includes(url.hostname)) external.push(request.url());
+  });
+  await setupMock(page, { test: true });
+  await expect(page.locator('.model-trigger-name')).toHaveText('mock-reasoner');
+  await sendAndWait(page, 'Hello there. Show me the mock answer.', 1);
+  await expect(page.locator('.markdown .code-block')).toBeVisible();
+  await expect(page.locator('.markdown table')).toBeVisible();
+  await expect(page.locator('.reasoning')).toBeVisible();
+  await expect(page.locator('.markdown a[href="https://example.com"]')).toBeVisible();
+  await page.reload();
+  await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  expect(await page.evaluate(() => JSON.stringify(localStorage).includes('test-key'))).toBe(false);
+  await page.keyboard.press('Control+K');
+  await expect(page.locator('.palette-modal')).toBeVisible();
+  await page.getByPlaceholder('Search threads or actions…').fill('toggle light');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await page.waitForTimeout(350);
+  const darkViolations = (await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''));
+  expect(darkViolations).toEqual([]);
+  expect(errors).toEqual([]);
+  expect(external).toEqual([]);
+});
+
+test('gateway capabilities, visible effort selector, and live thinking stream', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  await setupMock(page, { model: 'mock-gateway' });
+  await expect(page.locator('.model-trigger-name')).toHaveText('mock-gateway');
+
+  await page.locator('.model-trigger').click();
+  const gatewayRow = page.locator('.model-row').filter({ hasText: 'mock-gateway' });
+  await expect(gatewayRow).toContainText('reasoning');
+  await expect(gatewayRow).toContainText('vision');
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog', { name: 'Choose a model' })).toBeHidden();
+
+  const effort = page.locator('.composer-effort');
+  await expect(effort).toContainText('High');
+  await page.locator('textarea[aria-label="Message"]').fill('slow-reasoning hello');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+
+  const reasoning = page.locator('.message-assistant .reasoning');
+  await expect(reasoning).toBeVisible();
+  await expect(reasoning.locator('.reasoning-toggle')).toContainText('Thinking');
+  await expect(reasoning.locator('.reasoning-toggle')).toHaveAttribute('aria-expanded', 'true');
+  await expect(reasoning.locator('.reasoning-body')).toContainText('Planning');
+  await expect(reasoning.locator('.reasoning-body')).toContainText('a compact');
+  await waitIdle(page);
+  await expect(reasoning.locator('.reasoning-toggle')).toHaveAttribute('aria-expanded', 'false');
+  await expect(reasoning.locator('.reasoning-body')).toBeHidden();
+  const answer = page.locator('.message-assistant .markdown').last();
+  await expect(answer).toContainText('END_OF_MOCK');
+  await expect(answer).not.toContainText('Planning');
+  let log = await requests(request);
+  expect(log.at(-1)?.body.reasoning_effort).toBe('high');
+
+  await effort.click();
+  await page.getByRole('menuitemradio', { name: 'Low' }).click();
+  await expect(effort).toContainText('Low');
+  await page.locator('textarea[aria-label="Message"]').fill('low effort reply');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+  await waitIdle(page);
+  log = await requests(request);
+  expect(log.at(-1)?.body.reasoning_effort).toBe('low');
+  expect(errors).toEqual([]);
+});
+
+test('auto-title uses the selected model on low and a manual rename wins', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  await setupMock(page, { model: 'mock-gateway' });
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Plan a quiet weekend');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Mock conversation title', { timeout: 20000 });
+  const titleCall = (await allRequests(request)).find(isTitleRequest);
+  expect(titleCall?.body.model).toBe('mock-gateway');
+  expect(titleCall?.body.reasoning_effort).toBe('low');
+  expect(titleCall?.body.stream).toBe(false);
+
+  await page.getByRole('button', { name: /Actions for Mock conversation title/ }).click();
+  await page.getByRole('menuitem', { name: 'Rename' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Rename thread' });
+  await dialog.locator('input').fill('My own title');
+  await dialog.getByRole('button', { name: 'Rename' }).click();
+  await expect(page.locator('.topbar-thread-title')).toHaveText('My own title');
+  await page.reload();
+  await expect(page.locator('.topbar-thread-title')).toHaveText('My own title');
+  expect(errors).toEqual([]);
+});
+
+test('a manual rename wins while the title request is still in flight', async ({ page }) => {
+  const errors = trackErrors(page);
+  await setupMock(page);
+  let titleSeen = false;
+  let releaseTitle: (() => void) | null = null;
+  const titleGate = new Promise<void>((resolve) => { releaseTitle = resolve; });
+  await page.route('**/v1/chat/completions', async (route) => {
+    if (route.request().method() !== 'POST') { await route.continue(); return; }
+    const body = route.request().postDataJSON();
+    if (isTitleRequest({ body })) { titleSeen = true; await titleGate; }
+    const response = await route.fetch();
+    await route.fulfill({ response });
+  });
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Race for the title');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  await expect.poll(() => titleSeen).toBe(true);
+
+  await page.locator('.thread-row').first().locator('.thread-more').click();
+  await page.getByRole('menuitem', { name: 'Rename' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Rename thread' });
+  await dialog.locator('input').fill('Manual title');
+  await dialog.getByRole('button', { name: 'Rename' }).click();
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Manual title');
+  releaseTitle?.();
+  await page.waitForTimeout(600);
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Manual title');
+  await page.reload();
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Manual title');
+  expect(errors).toEqual([]);
+});
+
+test('a failed title request keeps the first-line title', async ({ page }) => {
+  const errors = trackErrors(page);
+  await setupMock(page);
+  await page.route('**/v1/chat/completions', async (route) => {
+    if (route.request().method() !== 'POST') { await route.continue(); return; }
+    const body = route.request().postDataJSON();
+    if (isTitleRequest({ body })) {
+      await route.fulfill({ status: 500, headers: { ...githubCors(), 'content-type': 'application/json' }, body: JSON.stringify({ error: { message: 'title failed' } }) });
+      return;
+    }
+    await route.continue();
+  });
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Keep this title');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  await page.waitForTimeout(600);
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Keep this title');
+  expect(errors.filter((error) => !error.includes('status of 500'))).toEqual([]);
+});
+
+test('a skill can be created in GitHub from settings and activated from the slash menu', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  const state: GitHubTestState = { files: new Map(), calls: [], nextSha: 0 };
+  await mockGitHub(page, state);
+  await setupMock(page);
+  await openSettings(page);
+  await goSettings(page, 'Skills');
+
+  await page.getByLabel('Repository').fill('owner/repo');
+  await page.getByLabel('Branch').fill('main');
+  await page.getByLabel('Skills folder').fill('skills');
+  await page.getByLabel('GitHub token (optional for public reading)').fill('ghp_test');
+  await page.getByRole('button', { name: 'Save and load' }).click();
+  await expect(page.locator('.skill-success')).toContainText('Connected to owner/repo');
+
+  await page.getByRole('button', { name: 'New skill' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New skill' });
+  expect((await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''))).toEqual([]);
+  await dialog.getByLabel('Skill name (folder)').fill('meeting-notes');
+  await dialog.getByLabel('Description').fill('Summarize meeting notes and list action items. Use when asked to recap a meeting.');
+  await dialog.getByLabel('Instructions').fill('# Meeting notes\n\nSummarize decisions and action items.');
+  await dialog.getByRole('button', { name: 'Commit to GitHub' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.skill-row').filter({ hasText: 'meeting-notes' })).toBeVisible();
+
+  const put = state.calls.find((call) => call.method === 'PUT');
+  expect(put?.path).toBe('/repos/owner/repo/contents/skills/meeting-notes/SKILL.md');
+  expect(put?.body.branch).toBe('main');
+  const committed = Buffer.from(put?.body.content || '', 'base64').toString('utf8');
+  expect(committed).toContain('name: meeting-notes');
+  expect(committed).toContain('Summarize decisions and action items.');
+  expect(await page.evaluate(() => JSON.stringify(localStorage).includes('ghp_test'))).toBe(false);
+
+  await goSettings(page, 'Data & privacy');
+  await page.getByRole('button', { name: 'Copy backup' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Copy backup JSON' }).click();
+  await expect(page.locator('.toast').last()).toContainText('Workspace backup copied');
+  const backupText = await page.evaluate(async () => await navigator.clipboard.readText());
+  expect(backupText).toContain('"app": "folio"');
+  expect(backupText).not.toContain('ghp_test');
+
+  await page.getByRole('button', { name: 'Back to workspace' }).click();
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('/meeting');
+  await expect(page.locator('.slash-skill-item')).toContainText('meeting-notes');
+  await area.press('Enter');
+  await expect(page.locator('.skills-strip')).toContainText('meeting-notes');
+  await expect(area).toHaveValue('');
+  await area.fill('Summarize this meeting');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+
+  const log = await requests(request);
+  const last = log[log.length - 1];
+  expect(last.body.messages[0].role).toBe('system');
+  expect(last.body.messages[0].content).toContain('## Skill: meeting-notes');
+  expect(last.body.messages[0].content).toContain('Summarize decisions and action items.');
+  expect(errors).toEqual([]);
+});
+
+test('existing GitHub skills can be edited and deleted from settings', async ({ page }) => {
+  const errors = trackErrors(page);
+  const state: GitHubTestState = { files: new Map(), calls: [], nextSha: 0 };
+  state.files.set('skills/contract-review/SKILL.md', '---\nname: contract-review\ndescription: Old description.\n---\n\nOld instructions.\n');
+  await mockGitHub(page, state);
+  await setupMock(page);
+  await openSettings(page);
+  await goSettings(page, 'Skills');
+  await page.getByLabel('Repository').fill('owner/repo');
+  await page.getByLabel('GitHub token (optional for public reading)').fill('ghp_test');
+  await page.getByRole('button', { name: 'Save and load' }).click();
+  await expect(page.locator('.skill-row').filter({ hasText: 'contract-review' })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Edit contract-review' }).click();
+  let dialog = page.getByRole('dialog', { name: 'Edit skill' });
+  await dialog.getByLabel('Description').fill('Reviews contracts and flags risky clauses.');
+  await dialog.getByLabel('Instructions').fill('Read the terms and flag risks.');
+  await dialog.getByRole('button', { name: 'Commit to GitHub' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.skill-row').filter({ hasText: 'Reviews contracts and flags risky clauses.' })).toBeVisible();
+  const put = state.calls.find((call) => call.method === 'PUT');
+  expect(put?.body.sha).toBe('sha-skills/contract-review/SKILL.md');
+  expect(Buffer.from(put?.body.content || '', 'base64').toString('utf8')).toContain('Read the terms and flag risks.');
+
+  page.once('dialog', (confirm) => { void confirm.accept(); });
+  await page.getByRole('button', { name: 'Delete contract-review' }).click();
+  await expect(page.locator('.skill-row').filter({ hasText: 'contract-review' })).toHaveCount(0);
+  expect(state.calls.some((call) => call.method === 'DELETE')).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test('workspaces scope threads, apply their instructions and default model, and folders group them', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  await setupMock(page, { model: 'mock-reasoner' });
+  await page.getByRole('button', { name: /Switch workspace/ }).click();
+  await page.getByRole('menuitem', { name: 'New workspace…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New workspace' });
+  await dialog.getByLabel('Name').fill('Client work');
+  await dialog.getByLabel('Workspace instructions').fill('Always answer in British English.');
+  await dialog.getByLabel('Default model for new threads').selectOption({ label: 'mock-fast' });
+  await dialog.getByRole('button', { name: 'Create workspace' }).click();
+  await expect(page.getByRole('button', { name: 'Switch workspace: Client work' })).toBeVisible();
+  await expect(page.locator('.composer-model')).toHaveText('mock-fast');
+
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Hello from client work');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  let log = await requests(request);
+  let last = log[log.length - 1];
+  expect(last.body.model).toBe('mock-fast');
+  expect(last.body.messages[0].role).toBe('system');
+  expect(last.body.messages[0].content).toContain('Always answer in British English.');
+
+  await page.getByRole('button', { name: 'New folder' }).click();
+  const folderDialog = page.getByRole('dialog', { name: 'New folder' });
+  await folderDialog.getByLabel('Folder name').fill('Drafts');
+  await folderDialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(page.locator('.folder-toggle').filter({ hasText: 'Drafts' })).toBeVisible();
+
+  await page.locator('.thread-row').first().getByRole('button', { name: /Actions for/ }).click();
+  await page.getByRole('menuitem', { name: 'Move to…' }).click();
+  const moveDialog = page.getByRole('dialog', { name: 'Move thread' });
+  await moveDialog.getByLabel('Folder').selectOption({ label: 'Drafts' });
+  await moveDialog.getByRole('button', { name: 'Move thread' }).click();
+  await expect(page.locator('.folder-group').filter({ hasText: 'Drafts' }).locator('.thread-row')).toHaveCount(1);
+
+  await page.getByRole('button', { name: 'Switch workspace: Client work' }).click();
+  await page.getByRole('menuitemradio', { name: 'General' }).click();
+  await expect(page.locator('.thread-row')).toHaveCount(0);
+  await expect(page.locator('.composer-model')).toHaveText('mock-reasoner');
+  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
+  await page.getByRole('menuitemradio', { name: 'Client work' }).click();
+  await expect(page.locator('.folder-group').filter({ hasText: 'Drafts' }).locator('.thread-row')).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test('a workspace default skill is inherited by new threads', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  const state: GitHubTestState = { files: new Map(), calls: [], nextSha: 0 };
+  state.files.set('skills/style-guide/SKILL.md', '---\nname: style-guide\ndescription: Use the house style guide when writing.\n---\n\nUse active voice and short sentences.\n');
+  await mockGitHub(page, state);
+  await setupMock(page);
+  await openSettings(page);
+  await goSettings(page, 'Skills');
+  await page.getByLabel('Repository').fill('owner/repo');
+  await page.getByLabel('GitHub token (optional for public reading)').fill('ghp_test');
+  await page.getByRole('button', { name: 'Save and load' }).click();
+  await expect(page.locator('.skill-row').filter({ hasText: 'style-guide' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to workspace' }).click();
+
+  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
+  await page.getByRole('menuitem', { name: 'Workspace settings…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Workspace settings' });
+  expect((await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''))).toEqual([]);
+  await dialog.getByRole('checkbox', { name: /style-guide/ }).check();
+  await dialog.getByRole('button', { name: 'Save workspace' }).click();
+  await expect(page.locator('.skills-strip')).toContainText('style-guide');
+
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Write a short update');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
+  const log = await requests(request);
+  const last = log[log.length - 1];
+  expect(last.body.messages[0].content).toContain('## Skill: style-guide');
+  expect(last.body.messages[0].content).toContain('Use active voice and short sentences.');
+  expect(errors).toEqual([]);
+});
+
+test('an existing profile refreshes missing model capabilities before sending', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  await setupMock(page, { model: 'mock-gateway' });
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('folio-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(['models', 'modelCache'], 'readwrite');
+      const models = tx.objectStore('models');
+      const cache = tx.objectStore('modelCache');
+      const modelRows = models.getAll();
+      modelRows.onsuccess = () => {
+        for (const model of modelRows.result as Array<Record<string, unknown>>) {
+          delete model.reasoning; delete model.vision; delete model.maxOutput; models.put(model);
+        }
+      };
+      const cacheRows = cache.getAll();
+      cacheRows.onsuccess = () => {
+        for (const row of cacheRows.result as Array<{ models: Array<Record<string, unknown>> }>) {
+          for (const model of row.models) { delete model.reasoning; delete model.vision; delete model.maxOutput; }
+          cache.put(row);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  });
+  await page.reload();
+  await expect(page.locator('.composer-effort')).toContainText('High');
+  await page.locator('textarea[aria-label="Message"]').fill('refresh capabilities hello');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+  await expect(page.locator('.message-assistant')).toHaveCount(1, { timeout: 20000 });
+  await waitIdle(page);
+  const log = await requests(request);
+  expect(log.at(-1)?.body.reasoning_effort).toBe('high');
+  const profile = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('folio-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const rows = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+      const request = db.transaction('models').objectStore('models').getAll();
+      request.onsuccess = () => resolve(request.result as Array<Record<string, unknown>>);
+      request.onerror = () => reject(request.error);
+    });
+    db.close();
+    const match = rows.find((row) => row.modelId === 'mock-gateway');
+    return match ? { reasoning: match.reasoning, vision: match.vision, maxOutput: match.maxOutput } : null;
+  });
+  expect(profile).toEqual({ reasoning: true, vision: true, maxOutput: 8192 });
+  expect(errors).toEqual([]);
+});
+
+test('clipboard: mixed paste keeps text, image-only attaches, text file reaches the provider', async ({ page, request }) => {
+  await setupMock(page);
+  const mixed = await dispatchPaste(page, 'mixed');
+  expect(mixed.prevented).toBe(false);
+  await expect(page.locator('.paste-offer')).toContainText('Text was kept');
+  await page.getByRole('button', { name: 'Attach file' }).click();
+  await expect(page.locator('.pending-attachment')).toHaveCount(1);
+  await page.locator('textarea[aria-label="Message"]').fill('Describe this image');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(1, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  let log = await requests(request);
+  let last = log[log.length - 1];
+  let user = [...last.body.messages].reverse().find((message: any) => message.role === 'user');
+  expect(Array.isArray(user.content)).toBe(true);
+  expect(user.content.some((part: any) => part.type === 'image_url')).toBe(true);
+  expect(JSON.stringify(user.content)).toContain('Describe this image');
+
+  const imageOnly = await dispatchPaste(page, 'image');
+  expect(imageOnly.prevented).toBe(true);
+  await expect(page.locator('.pending-attachment')).toHaveCount(1);
+  await page.locator('textarea[aria-label="Message"]').fill('What colour is it?');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(2, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+
+  const textFile = await dispatchPaste(page, 'text-file');
+  expect(textFile.prevented).toBe(true);
+  await expect(page.locator('.pending-attachment')).toContainText('notes.md');
+  await page.locator('textarea[aria-label="Message"]').fill('Summarize the notes');
+  await page.locator('textarea[aria-label="Message"]').press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(3, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  log = await requests(request);
+  last = log[log.length - 1];
+  user = [...last.body.messages].reverse().find((message: any) => message.role === 'user');
+  expect(user.content).toContain('Attached text: notes.md');
+  expect(user.content).toContain('launch is on Tuesday');
+});
+
+test('retry, regenerate, branch switching, and edit as a sibling', async ({ page }) => {
+  await setupMock(page);
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('fail-once please');
+  await area.press('Enter');
+  await expect(page.locator('.error-box')).toBeVisible();
+  await expect(page.locator('.error-box')).toContainText('Transient mock failure');
+  await page.locator('.error-box').getByRole('button', { name: 'Retry' }).click();
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(1, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect(page.locator('.message-assistant .branch-nav')).toContainText('2 / 2', { timeout: 20000 });
+  await waitIdle(page);
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  await page.locator('.message-assistant .branch-nav').getByRole('button', { name: 'Previous version' }).click();
+  await expect(page.locator('.message-assistant .branch-nav')).toContainText('1 / 2');
+  const userMessage = page.locator('.message-user').first();
+  await userMessage.hover();
+  await userMessage.getByRole('button', { name: 'Edit and branch' }).click();
+  await expect(area).toHaveValue('fail-once please');
+  await area.fill('Edited question');
+  await area.press('Enter');
+  await expect(page.locator('.message-user .user-text').last()).toHaveText('Edited question');
+  await expect(page.locator('.message-user .branch-nav')).toContainText('2 / 2');
+  await waitIdle(page);
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+});
+
+test('stop keeps the partial reply and regenerate finishes a new one', async ({ page }) => {
+  await setupMock(page);
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('slow-answer please');
+  await area.press('Enter');
+  await expect(page.locator('.stop-btn')).toBeVisible();
+  await expect(page.locator('.message-assistant .markdown').last()).not.toHaveText('');
+  await page.locator('.stop-btn').click();
+  await expect(page.locator('.status-note')).toContainText('Stopped before completion');
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('Here is');
+  await page.getByRole('button', { name: 'Regenerate reply' }).click();
+  await expect(page.locator('.message-assistant .branch-nav')).toContainText('2 / 2', { timeout: 20000 });
+  await waitIdle(page);
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+});
+
+test('references, prompt variables, and compare mode', async ({ page, request }) => {
+  await setupMock(page);
+  await sendAndWait(page, 'First message', 1);
+  const refSection = page.locator('.inspector-section').filter({ hasText: 'References' });
+  await refSection.getByRole('button', { name: 'Add' }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.locator('label.field').filter({ hasText: 'Title' }).locator('input').fill('Project brief');
+  await dialog.locator('label.field').filter({ hasText: 'Text' }).locator('textarea').fill('The secret word is marigold.');
+  await dialog.getByRole('button', { name: 'Save reference' }).click();
+  await expect(page.locator('.ref-row')).toContainText('Project brief');
+  await sendAndWait(page, 'Use the reference', 2);
+  let log = await requests(request);
+  let last = log[log.length - 1];
+  expect(last.body.messages[0].role).toBe('system');
+  expect(last.body.messages[0].content).toContain('marigold');
+
+  await openSettings(page);
+  await goSettings(page, 'Prompts');
+  await page.getByRole('button', { name: 'New prompt' }).click();
+  dialog = page.getByRole('dialog');
+  await dialog.locator('label.field').filter({ hasText: 'Title' }).locator('input').fill('Explain');
+  await dialog.locator('label.field').filter({ hasText: 'Prompt' }).locator('textarea').fill('Explain {{topic}} briefly.');
+  await dialog.getByRole('button', { name: 'Save prompt' }).click();
+  await expect(page.locator('.prompt-row')).toContainText('Explain');
+  await page.getByRole('button', { name: 'Back to workspace' }).click();
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('keep this draft');
+  await page.getByRole('button', { name: 'Saved prompts' }).click();
+  await expect(page.locator('.slash-menu')).toBeVisible();
+  await expect(area).toHaveValue('keep this draft');
+  await area.press('Escape');
+  await expect(page.locator('.slash-menu')).toHaveCount(0);
+  await expect(area).toHaveValue('keep this draft');
+  await area.fill('/');
+  await expect(page.locator('.slash-menu')).toBeVisible();
+  await page.locator('.slash-item').filter({ hasText: 'Explain' }).click();
+  dialog = page.getByRole('dialog', { name: 'Explain' });
+  await dialog.locator('label.field').filter({ hasText: 'topic' }).locator('textarea').fill('SQL joins');
+  await dialog.getByRole('button', { name: 'Insert prompt' }).click();
+  await expect(area).toHaveValue('Explain SQL joins briefly.');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(3, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+
+  await page.getByRole('button', { name: 'Compare models' }).click();
+  dialog = page.getByRole('dialog', { name: 'Compare models' });
+  await dialog.locator('.compare-row').filter({ hasText: 'mock-reasoner' }).click();
+  await dialog.locator('.compare-row').filter({ hasText: 'mock-fast' }).click();
+  await dialog.getByRole('button', { name: /Compare 2 models/ }).click();
+  await expect(page.locator('.compare-strip')).toContainText('mock-reasoner');
+  await area.fill('Compare this prompt');
+  await area.press('Enter');
+  await expect(page.locator('.compare-panel')).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('.compare-column')).toHaveCount(2);
+  await expect(page.locator('.compare-column .markdown')).toHaveCount(2, { timeout: 20000 });
+  await expect(page.locator('.compare-column .is-streaming')).toHaveCount(0, { timeout: 20000 });
+  await page.locator('.compare-column').first().getByRole('button', { name: 'Keep this response' }).click();
+  await expect(page.locator('.compare-panel')).toHaveCount(0);
+});
+
+test('backup via clipboard, erase, and import replace the workspace', async ({ page }) => {
+  await setupMock(page);
+  await sendAndWait(page, 'Backup me', 1);
+  await page.getByRole('button', { name: 'New folder' }).click();
+  const folderDialog = page.getByRole('dialog', { name: 'New folder' });
+  await folderDialog.getByLabel('Folder name').fill('Backup folder');
+  await folderDialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(page.locator('.folder-toggle').filter({ hasText: 'Backup folder' })).toBeVisible();
+  await openSettings(page);
+  await goSettings(page, 'Data & privacy');
+  await page.getByRole('button', { name: 'Copy backup' }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: 'Copy backup JSON' }).click();
+  await expect(page.locator('.toast').last()).toContainText('Workspace backup copied');
+  const backupText = await page.evaluate(async () => await navigator.clipboard.readText());
+  expect(backupText).toContain('"app": "folio"');
+  expect(backupText).toContain('Backup me');
+  expect(backupText).not.toContain('test-key');
+  page.on('dialog', (confirm) => { void confirm.accept(); });
+  await page.getByRole('button', { name: 'Erase everything' }).click();
+  await expect(page.getByRole('button', { name: 'Add a connection' }).first()).toBeVisible();
+  await openSettings(page);
+  await goSettings(page, 'Data & privacy');
+  await page.getByRole('button', { name: 'Import backup' }).click();
+  dialog = page.getByRole('dialog');
+  await dialog.locator('label.field').filter({ hasText: 'Backup JSON' }).locator('textarea').fill(backupText);
+  await dialog.getByRole('button', { name: 'Review backup' }).click();
+  await expect(dialog.locator('.import-preview')).toContainText('Ready to import');
+  await dialog.getByRole('button', { name: 'Replace workspace' }).click();
+  await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  await expect(page.locator('.folder-toggle').filter({ hasText: 'Backup folder' })).toBeVisible();
+
+  const legacy = JSON.parse(backupText) as Record<string, unknown>;
+  legacy.version = 1;
+  delete legacy.workspaces;
+  delete legacy.folders;
+  await openSettings(page);
+  await goSettings(page, 'Data & privacy');
+  await page.getByRole('button', { name: 'Import backup' }).click();
+  dialog = page.getByRole('dialog');
+  await dialog.locator('label.field').filter({ hasText: 'Backup JSON' }).locator('textarea').fill(JSON.stringify(legacy));
+  await dialog.getByRole('button', { name: 'Review backup' }).click();
+  await expect(dialog.locator('.import-preview')).toContainText('Ready to import');
+  await dialog.getByRole('button', { name: 'Replace workspace' }).click();
+  await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  await expect(page.getByRole('button', { name: /Switch workspace/ })).toContainText('General');
+  await expect(page.locator('.folder-toggle').filter({ hasText: 'Backup folder' })).toHaveCount(0);
+});
+
+test('Anthropic and Gemini adapters work end to end', async ({ page, request }) => {
+  await page.goto('/');
+  await page.locator('.onboarding .btn-primary').click();
+  await fillConnection(page, { preset: 'anthropic', name: 'Mock Anthropic', url: MOCK + '/v1', key: 'test-key' });
+  await pickModel(page, 'mock-reasoner');
+  await sendAndWait(page, 'Anthropic hello', 1);
+  await expect(page.locator('.reasoning')).toBeVisible();
+
+  await openSettings(page);
+  await page.locator('.settings-nav-item').filter({ hasText: 'Connections' }).click();
+  await page.getByRole('button', { name: 'Add connection' }).click();
+  await fillConnection(page, { preset: 'gemini', name: 'Mock Gemini', url: MOCK + '/v1beta', key: 'test-key' });
+  await pickModel(page, 'mock-gemini');
+  await sendAndWait(page, 'Gemini hello', 2);
+  const log = await requests(request);
+  expect(log.some((item) => item.url === '/v1/messages')).toBe(true);
+  expect(log.some((item) => item.url.includes(':streamGenerateContent?alt=sse'))).toBe(true);
+});
+
+test('changing a connection endpoint clears the old key', async ({ page }) => {
+  await setupMock(page);
+  await openSettings(page);
+  await page.locator('.settings-nav-item').filter({ hasText: 'Connections' }).click();
+  await page.locator('.connection-row').getByRole('button', { name: 'Edit' }).click();
+  let dialog = page.getByRole('dialog');
+  await dialog.locator('label.field').filter({ hasText: 'API URL' }).locator('input').fill(MOCK + '/v1-changed');
+  await dialog.getByRole('button', { name: 'Save changes' }).click();
+  await expect(page.locator('.toast').last()).toContainText('old key was cleared');
+  await page.locator('.connection-row').getByRole('button', { name: 'Edit' }).click();
+  dialog = page.getByRole('dialog');
+  await expect(dialog.locator('label.field').filter({ hasText: 'API key' }).locator('input')).toHaveValue('');
+});
+
+test.describe('mobile', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+  test('drawers, inspector, chat, and overflow', async ({ page }) => {
+    await setupMock(page);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', { name: 'Open threads' }).click();
+    await expect(page.locator('.sidebar')).toHaveClass(/is-open/);
+    await page.locator('.sidebar-close').click();
+    await expect(page.locator('.sidebar')).not.toHaveClass(/is-open/);
+    await sendAndWait(page, 'Mobile hello', 1);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await page.getByRole('button', { name: 'Show inspector' }).click();
+    await expect(page.locator('.inspector')).toBeVisible();
+    await page.locator('.inspector').getByRole('button', { name: 'Close inspector' }).click();
+    await expect(page.locator('.inspector')).toHaveCount(0);
+  });
+});
+
+test('a large paste can be kept as a reference and reaches the next request', async ({ page, request }) => {
+  await setupMock(page);
+  await page.locator('textarea[aria-label="Message"]').focus();
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'The launch code is ORCHID-42. '.repeat(360));
+    const event = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    document.querySelector('textarea[aria-label="Message"]')?.dispatchEvent(event);
+  });
+  await expect(page.locator('.paste-offer')).toContainText('Large paste');
+  await page.getByRole('button', { name: 'Keep as reference' }).click();
+  await expect(page.locator('.ref-row')).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('textarea[aria-label="Message"]')).toHaveValue('');
+  await sendAndWait(page, 'What is the launch code?', 1);
+  const log = await requests(request);
+  const last = log[log.length - 1];
+  expect(last.body.messages[0].role).toBe('system');
+  expect(last.body.messages[0].content).toContain('ORCHID-42');
+});
+
+test('blocked clipboard writes fall back to a selectable copy dialog', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => Promise.reject(new DOMException('denied', 'NotAllowedError')) }, configurable: true });
+    document.execCommand = () => false;
+  });
+  await setupMock(page);
+  await sendAndWait(page, 'Copy me', 1);
+  await openSettings(page);
+  await goSettings(page, 'Data & privacy');
+  await page.getByRole('button', { name: 'Copy backup' }).click();
+  const exportDialog = page.getByRole('dialog');
+  await exportDialog.getByRole('button', { name: 'Copy backup JSON' }).click();
+  const fallback = page.getByRole('dialog', { name: 'Copy this text' });
+  await expect(fallback).toBeVisible();
+  const text = await fallback.locator('textarea').inputValue();
+  expect(text).toContain('"app": "folio"');
+  expect(text).toContain('Copy me');
+});
+
+
+test('manual model IDs work when an endpoint hides its model list', async ({ page }) => {
+  await setupMock(page);
+  await page.locator('.model-trigger').click();
+  const dialog = page.getByRole('dialog', { name: 'Choose a model' });
+  await dialog.locator('#manualModelId').fill('custom-manual-model');
+  await dialog.getByRole('button', { name: 'Use model' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  await expect(page.locator('.model-trigger-name')).toHaveText('custom-manual-model');
+  await sendAndWait(page, 'Manual model hello', 1);
+});
+
+
+test('a failed first send keeps the typed message and creates no thread', async ({ page }) => {
+  await setupMock(page);
+  await page.evaluate(() => sessionStorage.removeItem('folio.secrets.session.v1'));
+  await page.reload();
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.waitFor();
+  await area.fill('Do not lose this message');
+  await area.press('Enter');
+  await expect(page.locator('.toast').last()).toContainText('Add an API key');
+  await expect(area).toHaveValue('Do not lose this message');
+  await expect(page.locator('.thread-row')).toHaveCount(0);
+});
+
+test('erasing during a stream does not resurrect messages after reload', async ({ page }) => {
+  await setupMock(page);
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('slow-answer please');
+  await area.press('Enter');
+  await expect(page.locator('.stop-btn')).toBeVisible();
+  await openSettings(page);
+  await goSettings(page, 'Data & privacy');
+  page.on('dialog', (dialog) => { void dialog.accept(); });
+  await page.getByRole('button', { name: 'Erase everything' }).click();
+  await expect(page.locator('.onboarding .btn-primary')).toBeVisible();
+  await page.waitForTimeout(400);
+  await page.reload();
+  await page.waitForTimeout(400);
+  await expect(page.locator('.onboarding .btn-primary')).toBeVisible();
+  const count = await page.evaluate(async () => await new Promise<number>((resolve) => {
+    const request = indexedDB.open('folio-db');
+    request.onsuccess = () => {
+      const database = request.result;
+      const transaction = database.transaction('nodes', 'readonly');
+      const counter = transaction.objectStore('nodes').count();
+      counter.onsuccess = () => resolve(counter.result);
+      counter.onerror = () => resolve(-1);
+    };
+    request.onerror = () => resolve(-1);
+  }));
+  expect(count).toBe(0);
+});
+
+test('forked threads keep shared attachments after the original thread is deleted', async ({ page, request }) => {
+  await setupMock(page);
+  const pasted = await dispatchPaste(page, 'image');
+  expect(pasted.prevented).toBe(true);
+  await expect(page.locator('.pending-attachment')).toHaveCount(1);
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('Fork image');
+  await area.press('Enter');
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(1, { timeout: 20000 });
+  await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
+  await expect(page.locator('.topbar-thread-title')).toHaveText('Mock conversation title', { timeout: 20000 });
+  const original = page.locator('.thread-row').filter({ hasText: 'Mock conversation title' }).filter({ hasNotText: 'Fork of' });
+  await original.hover();
+  await original.locator('.thread-more').click();
+  await page.getByRole('menuitem', { name: 'Fork from latest' }).click();
+  await expect(page.locator('.thread-row')).toHaveCount(2);
+  await expect(page.locator('.thread-row.is-active')).toContainText('Fork of Mock conversation title');
+  await original.hover();
+  await original.locator('.thread-more').click();
+  page.once('dialog', (dialog) => { void dialog.accept(); });
+  await page.getByRole('menuitem', { name: 'Delete' }).click();
+  await expect(page.locator('.thread-row')).toHaveCount(1);
+  await page.reload();
+  await expect(page.locator('.message-user .attachment-image')).toBeVisible({ timeout: 10000 });
+  await sendAndWait(page, 'Describe again', 2);
+  const log = await requests(request);
+  const last = log[log.length - 1];
+  const userWithImage = last.body.messages.find((message: any) => message.role === 'user' && Array.isArray(message.content) && message.content.some((part: any) => part.type === 'image_url'));
+  expect(userWithImage).toBeTruthy();
+});
+
+
+test('accessibility smoke: welcome, chat, and settings', async ({ page }) => {
+  const scan = async () => (await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''));
+  await page.goto('/');
+  expect(await scan()).toEqual([]);
+  await setupMock(page);
+  await sendAndWait(page, 'Accessibility smoke test', 1);
+  expect(await scan()).toEqual([]);
+  await openSettings(page);
+  expect(await scan()).toEqual([]);
+  await goSettings(page, 'Skills');
+  expect(await scan()).toEqual([]);
+  await page.getByRole('button', { name: 'Back to workspace' }).click();
+  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
+  await page.getByRole('menuitem', { name: 'Workspace settings…' }).click();
+  expect(await scan()).toEqual([]);
+});
