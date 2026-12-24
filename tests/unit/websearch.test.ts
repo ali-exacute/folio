@@ -3,6 +3,7 @@ import { composeThreadContext, composeWebPrompt } from '../../src/lib/chat/reque
 import { estimateContext } from '../../src/lib/tokens';
 import { defaultGeneration } from '../../src/lib/constants';
 import { normalizeMwmblResults, normalizeWebQuery, searchWeb, WebSearchError } from '../../src/lib/websearch/mwmbl';
+import { MAX_WEB_SEARCHES, MAX_WEB_SEARCH_ROUNDS, parseWebSearchArguments, webSearchToolResult } from '../../src/lib/websearch/tool';
 import type { MessageNode, Reference, Thread, WebSearchSnapshot } from '../../src/types';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
@@ -13,6 +14,19 @@ const web: WebSearchSnapshot = {
 };
 
 describe('keyless Mwmbl search', () => {
+  it('validates model tool arguments and builds bounded untrusted tool results', () => {
+    expect(parseWebSearchArguments('{"query":"  quiet   search "}')).toBe('quiet search');
+    expect(parseWebSearchArguments('{"query":""}')).toBeNull();
+    expect(parseWebSearchArguments('not json')).toBeNull();
+    expect(parseWebSearchArguments('{"query":42}')).toBeNull();
+    expect(MAX_WEB_SEARCH_ROUNDS).toBe(4);
+    expect(MAX_WEB_SEARCHES).toBe(6);
+    const used = JSON.parse(webSearchToolResult(web).slice(webSearchToolResult(web).indexOf('\n') + 1));
+    expect(used.results[0]).toEqual({ title: 'Example note', url: 'https://example.org/note', excerpt: 'A useful excerpt.' });
+    expect(webSearchToolResult({ ...web, status: 'failed', sources: [], error: 'busy' })).toContain('Do not claim');
+    expect(webSearchToolResult({ ...web, status: 'omitted', sources: [] })).toContain('did not fit');
+  });
+
   it('normalizes queries and result fragments without trusting their shape', () => {
     expect(normalizeWebQuery('  quiet\n  web   search  ')).toBe('quiet web search');
     expect(normalizeWebQuery('x'.repeat(700))).toHaveLength(500);

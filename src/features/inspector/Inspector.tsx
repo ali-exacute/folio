@@ -119,7 +119,7 @@ export function Inspector() {
   const over = Boolean(estimate?.overBy && estimate.overBy > 0);
 
   const tri = (value: boolean | undefined): string => value === true ? 'yes' : value === false ? 'no' : 'auto';
-  const setTri = (key: 'vision' | 'reasoning', value: string) => { if (modelKey) void updateModelProfile(modelKey, { [key]: value === 'yes' ? true : value === 'no' ? false : undefined }); };
+  const setTri = (key: 'vision' | 'reasoning' | 'tools', value: string) => { if (modelKey) void updateModelProfile(modelKey, { [key]: value === 'yes' ? true : value === 'no' ? false : undefined }); };
 
   return (
     <motion.aside
@@ -154,7 +154,7 @@ export function Inspector() {
 
           <section className="inspector-section">
             <h3>Web search</h3>
-            <p className="field-hint">{thread.webSearchEnabled !== false ? 'On for new replies. Folio sends the latest message to Mwmbl and adds its excerpts as untrusted context. Turn Web off in the composer for private chats.' : 'Off for this thread. No message text is sent to Mwmbl. Turn Web on in the composer to ground replies in search results.'}</p>
+            <p className="field-hint">{thread.webSearchEnabled !== false ? 'On for new replies. The model can call Mwmbl when it decides a search would help; each query it writes is sent to Mwmbl and the excerpts come back as untrusted evidence. Turn Web off in the composer to prevent any search requests.' : 'Off for this thread. The model cannot call Mwmbl. Turn Web on in the composer to let it search when useful.'}</p>
           </section>
 
           <section className="inspector-section">
@@ -233,6 +233,7 @@ export function Inspector() {
                 <NumberField label="Max output" value={profile.maxOutput} onChange={(value) => void updateModelProfile(profile.key, { maxOutput: value })} placeholder="e.g. 8192" step={512} min={1} />
                 <label className="field field-compact"><span>Vision</span><select value={tri(profile.vision)} onChange={(event) => setTri('vision', event.target.value)}><option value="auto">Auto</option><option value="yes">Yes</option><option value="no">No</option></select></label>
                 <label className="field field-compact"><span>Reasoning</span><select value={tri(profile.reasoning)} onChange={(event) => setTri('reasoning', event.target.value)}><option value="auto">Auto</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+                <label className="field field-compact"><span>Tools</span><select value={tri(profile.tools)} onChange={(event) => setTri('tools', event.target.value)}><option value="auto">Auto</option><option value="yes">Yes</option><option value="no">No</option></select></label>
                 <NumberField label="Input price / 1M" value={profile.inputPrice} onChange={(value) => void updateModelProfile(profile.key, { inputPrice: value })} placeholder="0.00" step={0.01} min={0} />
                 <NumberField label="Output price / 1M" value={profile.outputPrice} onChange={(value) => void updateModelProfile(profile.key, { outputPrice: value })} placeholder="0.00" step={0.01} min={0} />
               </div>

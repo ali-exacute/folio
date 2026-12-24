@@ -1,7 +1,7 @@
 import type { Connection, ModelInfo, SecretRecord, Usage } from '../../types';
 import type { ChatInput, ProviderAdapter, ProviderRequest, StreamHandlers, StreamState, StreamResult } from './types';
 import { authHeaders, resolveUrls } from './url';
-import { appendReasoning, appendText, baseHeaders, coalesceMessages, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
+import { addFullToolCall, appendReasoning, appendText, appendToolCallDelta, baseHeaders, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
 import { ProviderError, inStreamError } from './errors';
 
 function usageFrom(raw: Record<string, unknown> | undefined): Usage | undefined {
@@ -31,12 +31,23 @@ function handleEvent(event: { event: string; data: string }, state: StreamState)
     const block = (json.content_block || {}) as Record<string, unknown>;
     if (block.type === 'text' && typeof block.text === 'string') appendText(state, block.text);
     if (block.type === 'thinking' && typeof block.thinking === 'string') appendReasoning(state, block.thinking);
+    if (block.type === 'tool_use') {
+      const index = typeof json.index === 'number' ? json.index : 0;
+      appendToolCallDelta(state, 'block:' + index, {
+        id: typeof block.id === 'string' ? block.id : undefined,
+        name: typeof block.name === 'string' ? block.name : undefined,
+      });
+    }
     return;
   }
   if (type === 'content_block_delta') {
     const delta = (json.delta || {}) as Record<string, unknown>;
     if (delta.type === 'text_delta') appendText(state, delta.text);
     else if (delta.type === 'thinking_delta') appendReasoning(state, delta.thinking);
+    else if (delta.type === 'input_json_delta') {
+      const index = typeof json.index === 'number' ? json.index : 0;
+      appendToolCallDelta(state, 'block:' + index, { arguments: typeof delta.partial_json === 'string' ? delta.partial_json : undefined });
+    }
     return;
   }
   if (type === 'message_delta') {
@@ -53,6 +64,13 @@ function handleFull(json: unknown, state: StreamState): void {
   for (const block of content) {
     if (block.type === 'text' && typeof block.text === 'string') appendText(state, block.text);
     else if (block.type === 'thinking' && typeof block.thinking === 'string') appendReasoning(state, block.thinking);
+    else if (block.type === 'tool_use') {
+      addFullToolCall(state, 'full:' + (typeof block.id === 'string' ? block.id : String(state.toolCalls.length)), {
+        id: typeof block.id === 'string' ? block.id : undefined,
+        name: typeof block.name === 'string' ? block.name : undefined,
+        arguments: block.input,
+      });
+    }
   }
   if (typeof obj.stop_reason === 'string') setFinish(state, obj.stop_reason);
   setUsage(state, usageFrom(obj.usage as Record<string, unknown> | undefined));
@@ -64,15 +82,43 @@ export const anthropicAdapter: ProviderAdapter = {
 
   buildRequest(input: ChatInput): ProviderRequest {
     const urls = resolveUrls(input.connection, input.modelId, input.settings.stream);
-    const messages = coalesceMessages(input.messages).map((message) => {
-      if (message.role === 'assistant') return { role: 'assistant', content: message.text };
+    const messages: Array<{ role: 'user' | 'assistant'; content: Array<Record<string, unknown>> }> = [];
+    const pushBlocks = (role: 'user' | 'assistant', blocks: Array<Record<string, unknown>>) => {
+      if (!blocks.length) return;
+      const last = messages[messages.length - 1];
+      if (last && last.role === role) last.content.push(...blocks);
+      else messages.push({ role, content: blocks });
+    };
+    const parseObject = (value: string): Record<string, unknown> => {
+      try {
+        const parsed = JSON.parse(value || '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+      } catch { return {}; }
+    };
+    for (const message of input.messages) {
+      if (message.role === 'assistant') {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (message.text.trim()) blocks.push({ type: 'text', text: message.text });
+        for (const call of message.toolCalls || []) {
+          blocks.push({ type: 'tool_use', id: call.id, name: call.name, input: parseObject(call.arguments) });
+        }
+        pushBlocks('assistant', blocks);
+        continue;
+      }
+      if (message.role === 'tool') {
+        pushBlocks('user', [{
+          type: 'tool_result', tool_use_id: message.toolCallId, content: message.text,
+          ...(message.isError ? { is_error: true } : {}),
+        }]);
+        continue;
+      }
       const blocks: Array<Record<string, unknown>> = [];
       for (const image of message.images || []) {
         blocks.push({ type: 'image', source: { type: 'base64', media_type: image.mime, data: image.base64 } });
       }
       if (message.text.trim()) blocks.push({ type: 'text', text: message.text });
-      return { role: 'user', content: blocks.length ? blocks : [{ type: 'text', text: ' ' }] };
-    });
+      pushBlocks('user', blocks.length ? blocks : [{ type: 'text', text: ' ' }]);
+    }
     const body: Record<string, unknown> = {
       model: input.modelId,
       max_tokens: input.settings.maxTokens ?? input.profile?.maxOutput ?? 4096,
@@ -82,6 +128,9 @@ export const anthropicAdapter: ProviderAdapter = {
     if (Number.isFinite(input.settings.temperature)) body.temperature = input.settings.temperature;
     if (Number.isFinite(input.settings.topP) && input.settings.topP !== 1) body.top_p = input.settings.topP;
     if (input.settings.stream) body.stream = true;
+    if (input.tools?.length) {
+      body.tools = input.tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters }));
+    }
     return {
       url: urls.chatUrl(input.settings.stream),
       method: 'POST',
@@ -108,6 +157,7 @@ export const anthropicAdapter: ProviderAdapter = {
         maxOutput: typeof maxOutput === 'number' ? maxOutput : undefined,
         vision: hints.vision ?? true,
         reasoning: hints.reasoning,
+        tools: true,
       });
     }
     models.sort((a, b) => a.id.localeCompare(b.id));

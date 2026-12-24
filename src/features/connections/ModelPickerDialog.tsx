@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronDown, Eye, Plus, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { Check, ChevronDown, Eye, Plus, RefreshCw, Search, Sparkles, Wrench, X } from 'lucide-react';
 import { Modal } from '../../components/Modal';
 import { useApp } from '../../store/app';
 import { PROTOCOL_LABELS } from '../../lib/constants';
@@ -114,6 +114,7 @@ export function ModelPickerDialog() {
                           {model.contextWindow ? <span>{contextLabel(model.contextWindow)}</span> : null}
                           {model.vision ? <span className="meta-with-icon"><Eye size={12} /> vision</span> : null}
                           {model.reasoning ? <span className="meta-with-icon"><Sparkles size={12} /> reasoning</span> : null}
+                          {model.tools ? <span className="meta-with-icon"><Wrench size={12} /> tools</span> : null}
                         </span>
                       </button>
                     );

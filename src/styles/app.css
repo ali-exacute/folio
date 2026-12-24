@@ -820,6 +820,7 @@
 .web-source-count { display: inline-flex; align-items: center; justify-content: center; min-width: 19px; height: 19px; padding: 0 5px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font-size: 11px; }
 .web-sources-body { padding: 0 10px 10px; }
 .web-search-query { margin: 0 0 6px; color: var(--muted); font-size: var(--text-small); overflow-wrap: anywhere; }
+.web-search-group + .web-search-group { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
 .web-sources ol { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .web-source-row a { display: flex; flex-direction: column; gap: 2px; padding: 7px 8px; border-radius: 7px; color: var(--ink); text-decoration: none; }
 .web-source-row a:hover { background: var(--bg-subtle); }

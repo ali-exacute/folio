@@ -27,6 +27,8 @@ export interface ModelInfo {
   maxOutput?: number;
   vision?: boolean;
   reasoning?: boolean;
+  /** Undefined means the endpoint did not say; Folio tries tools and falls back if rejected. */
+  tools?: boolean;
 }
 
 export interface ModelProfile {
@@ -37,6 +39,7 @@ export interface ModelProfile {
   maxOutput?: number;
   vision?: boolean;
   reasoning?: boolean;
+  tools?: boolean;
   inputPrice?: number;
   outputPrice?: number;
   updatedAt: number;
@@ -79,7 +82,7 @@ export type NodeStatus = 'complete' | 'streaming' | 'error' | 'stopped';
 export type MessageRole = 'user' | 'assistant';
 export type TitleState = 'heuristic' | 'generating' | 'model' | 'user' | 'failed';
 
-export type WebSearchStatus = 'used' | 'empty' | 'failed' | 'omitted';
+export type WebSearchStatus = 'searching' | 'used' | 'empty' | 'failed' | 'omitted';
 
 export interface WebSource {
   title: string;
@@ -113,7 +116,10 @@ export interface MessageNode {
   finishReason?: string;
   compareGroupId?: string;
   settingsSnapshot?: GenerationSettings;
+  /** One snapshot from the manual-search version. Kept for existing data and backups. */
   webSearch?: WebSearchSnapshot;
+  /** Model-requested searches made while producing this reply. */
+  webSearches?: WebSearchSnapshot[];
 }
 
 export interface Thread {

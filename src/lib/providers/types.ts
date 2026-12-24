@@ -2,10 +2,32 @@ import type { Connection, GenerationSettings, ModelInfo, ModelProfile, SecretRec
 
 export interface ProviderImage { mime: string; base64: string; name?: string }
 
+export interface ProviderToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ProviderToolCall {
+  id: string;
+  name: string;
+  /** JSON text exactly as the model emitted it. */
+  arguments: string;
+  /** Gemini thought signatures must be returned with the same call. */
+  signature?: string;
+}
+
 export interface ProviderMessage {
-  role: 'user' | 'assistant';
+  role: 'user' | 'assistant' | 'tool';
   text: string;
   images?: ProviderImage[];
+  toolCalls?: ProviderToolCall[];
+  /** Set on role: 'tool'. */
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  /** Transient reasoning for the same assistant tool-call round (OpenAI-compatible). */
+  reasoning?: string;
 }
 
 export interface ChatInput {
@@ -16,6 +38,8 @@ export interface ChatInput {
   messages: ProviderMessage[];
   systemPrompt: string;
   settings: GenerationSettings;
+  /** When present, the model may choose whether to call one of these tools. */
+  tools?: ProviderToolDefinition[];
 }
 
 export interface StreamHandlers {
@@ -32,6 +56,9 @@ export interface StreamState {
   finishReason?: string;
   sawData: boolean;
   handlers: StreamHandlers;
+  toolCalls: ProviderToolCall[];
+  /** Maps provider streaming keys (tool index or content block) to toolCalls. */
+  toolCallIndex: Record<string, number>;
 }
 
 export interface StreamResult {
@@ -39,6 +66,7 @@ export interface StreamResult {
   reasoning: string;
   usage?: Usage;
   finishReason?: string;
+  toolCalls?: ProviderToolCall[];
 }
 
 export interface ProviderRequest {

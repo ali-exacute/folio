@@ -1,7 +1,7 @@
 import type { Connection, ModelInfo, SecretRecord, Usage } from '../../types';
 import type { ChatInput, ProviderAdapter, ProviderRequest, StreamHandlers, StreamState, StreamResult } from './types';
 import { authHeaders, resolveUrls } from './url';
-import { appendReasoning, appendText, baseHeaders, coalesceMessages, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
+import { addFullToolCall, appendReasoning, appendText, baseHeaders, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
 import { ProviderError, inStreamError } from './errors';
 import { resolvedReasoningEffort } from '../constants';
 
@@ -16,6 +16,19 @@ function usageFrom(raw: Record<string, unknown> | undefined): Usage | undefined 
 
 function handleParts(parts: Array<Record<string, unknown>> | undefined, state: StreamState): void {
   for (const part of parts || []) {
+    const call = part.functionCall as { id?: unknown; name?: unknown; args?: unknown } | undefined;
+    if (call) {
+      addFullToolCall(state, 'part:' + state.toolCalls.length, {
+        id: typeof call.id === 'string' ? call.id : undefined,
+        name: typeof call.name === 'string' ? call.name : undefined,
+        arguments: call.args,
+        signature: typeof part.thoughtSignature === 'string' ? part.thoughtSignature : undefined,
+      });
+      continue;
+    }
+    if (typeof part.thoughtSignature === 'string' && state.toolCalls.length) {
+      state.toolCalls[state.toolCalls.length - 1].signature = part.thoughtSignature;
+    }
     if (part.thought === true) appendReasoning(state, part.text);
     else appendText(state, part.text);
   }
@@ -58,15 +71,48 @@ export const geminiAdapter: ProviderAdapter = {
 
   buildRequest(input: ChatInput): ProviderRequest {
     const urls = resolveUrls(input.connection, input.modelId, input.settings.stream);
-    const contents = coalesceMessages(input.messages).map((message) => {
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+    const pushParts = (role: 'user' | 'model', parts: Array<Record<string, unknown>>) => {
+      if (!parts.length) return;
+      const last = contents[contents.length - 1];
+      if (last && last.role === role) last.parts.push(...parts);
+      else contents.push({ role, parts });
+    };
+    const parseObject = (value: string): Record<string, unknown> => {
+      try {
+        const parsed = JSON.parse(value || '{}');
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+      } catch { return {}; }
+    };
+    for (const message of input.messages) {
+      if (message.role === 'assistant') {
+        const parts: Array<Record<string, unknown>> = [];
+        if (message.text.trim()) parts.push({ text: message.text });
+        for (const call of message.toolCalls || []) {
+          parts.push({
+            functionCall: { name: call.name, args: parseObject(call.arguments) },
+            ...(call.signature ? { thoughtSignature: call.signature } : {}),
+          });
+        }
+        pushParts('model', parts);
+        continue;
+      }
+      if (message.role === 'tool') {
+        pushParts('user', [{
+          functionResponse: {
+            name: message.toolName || 'search_web',
+            response: { result: message.text },
+          },
+        }]);
+        continue;
+      }
       const parts: Array<Record<string, unknown>> = [];
       if (message.text.trim()) parts.push({ text: message.text });
       for (const image of message.images || []) {
         parts.push({ inlineData: { mimeType: image.mime, data: image.base64 } });
       }
-      if (parts.length === 0) parts.push({ text: ' ' });
-      return { role: message.role === 'assistant' ? 'model' : 'user', parts };
-    });
+      pushParts('user', parts.length ? parts : [{ text: ' ' }]);
+    }
     const body: Record<string, unknown> = { contents };
     if (input.systemPrompt.trim()) body.systemInstruction = { parts: [{ text: input.systemPrompt }] };
     const generationConfig: Record<string, unknown> = {};
@@ -82,6 +128,10 @@ export const geminiAdapter: ProviderAdapter = {
       };
     }
     if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
+    if (input.tools?.length) {
+      body.tools = [{ functionDeclarations: input.tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })) }];
+      body.toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
+    }
     return {
       url: urls.chatUrl(input.settings.stream),
       method: 'POST',
@@ -109,6 +159,7 @@ export const geminiAdapter: ProviderAdapter = {
         maxOutput: typeof item.outputTokenLimit === 'number' ? item.outputTokenLimit : undefined,
         vision: hints.vision ?? true,
         reasoning: hints.reasoning,
+        tools: true,
       });
     }
     models.sort((a, b) => a.id.localeCompare(b.id));

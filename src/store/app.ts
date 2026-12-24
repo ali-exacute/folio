@@ -224,7 +224,12 @@ function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnaps
   const repaired: MessageNode[] = [];
   for (const node of snapshot.nodes) {
     if (node.status === 'streaming') {
-      const fixed: MessageNode = { ...node, status: 'error', error: 'This reply was interrupted when the page reloaded. Retry to continue.', updatedAt: Date.now() };
+      const fixed: MessageNode = {
+        ...node, status: 'error', error: 'This reply was interrupted when the page reloaded. Retry to continue.', updatedAt: Date.now(),
+        ...(node.webSearches?.some((item) => item.status === 'searching') ? {
+          webSearches: node.webSearches.map((item) => item.status === 'searching' ? { ...item, status: 'failed' as const, error: 'The search was interrupted when the page reloaded.' } : item),
+        } : {}),
+      };
       nodes[fixed.id] = fixed;
       repaired.push(fixed);
     } else {
@@ -847,7 +852,7 @@ export const useApp = create<AppState>((set, get) => ({
       profile = {
         key, connectionId, modelId, updatedAt: Date.now(),
         contextWindow: source?.contextWindow, maxOutput: source?.maxOutput,
-        vision: source?.vision, reasoning: source?.reasoning,
+        vision: source?.vision, reasoning: source?.reasoning, tools: source?.tools,
       };
       changed = true;
     } else if (source) {
@@ -856,6 +861,7 @@ export const useApp = create<AppState>((set, get) => ({
       if (next.maxOutput === undefined && source.maxOutput !== undefined) { next.maxOutput = source.maxOutput; changed = true; }
       if (next.vision === undefined && source.vision !== undefined) { next.vision = source.vision; changed = true; }
       if (next.reasoning === undefined && source.reasoning !== undefined) { next.reasoning = source.reasoning; changed = true; }
+      if (next.tools === undefined && source.tools !== undefined) { next.tools = source.tools; changed = true; }
       if (changed) { next.updatedAt = Date.now(); profile = next; }
     }
     if (changed) {

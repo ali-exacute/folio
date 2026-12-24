@@ -1,4 +1,4 @@
-import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Project, Thread, WebSearchSnapshot, Workspace } from '../../types';
+import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Project, Thread, Usage, WebSearchSnapshot, Workspace } from '../../types';
 import { DEFAULT_WORKSPACE_ID, defaultGeneration } from '../constants';
 import { useApp } from '../../store/app';
 import { getPath, hasStreamingNode } from './tree';
@@ -13,6 +13,7 @@ import { isSensitiveQueryKey } from '../providers/url';
 import { registerRun, unregisterRun, abortRun, abortThreadRuns } from './runRegistry';
 import { maybeGenerateThreadTitle } from './title';
 import { normalizeWebQuery, searchWeb } from '../websearch/mwmbl';
+import { MAX_WEB_SEARCHES, MAX_WEB_SEARCH_ROUNDS, WEB_SEARCH_TOOL, WEB_SEARCH_TOOL_NAME, parseWebSearchArguments, webSearchToolResult } from '../websearch/tool';
 
 const capabilityRefreshAttempts = new Set<string>();
 
@@ -34,6 +35,26 @@ async function findWebResults(query: string, signal: AbortSignal): Promise<WebSe
     if (signal.aborted) return null;
     return { status: 'failed', query: normalizeWebQuery(query), searchedAt: Date.now(), sources: [], error: errorText(error) };
   }
+}
+
+function addUsage(previous: Usage | undefined, next: Usage | undefined): Usage | undefined {
+  if (!next) return previous;
+  if (!previous) return { ...next };
+  const sum = (a?: number, b?: number) => a === undefined && b === undefined ? undefined : (a || 0) + (b || 0);
+  return {
+    inputTokens: sum(previous.inputTokens, next.inputTokens),
+    outputTokens: sum(previous.outputTokens, next.outputTokens),
+    totalTokens: sum(previous.totalTokens, next.totalTokens),
+    cacheReadTokens: sum(previous.cacheReadTokens, next.cacheReadTokens),
+    cacheWriteTokens: sum(previous.cacheWriteTokens, next.cacheWriteTokens),
+    ...(previous.estimated || next.estimated ? { estimated: true } : {}),
+  };
+}
+
+function isToolRejection(error: unknown): boolean {
+  return error instanceof ProviderError
+    && error.code === 'bad-request'
+    && /tool|function[\s_-]?call/i.test((error.detail || '') + ' ' + error.message);
 }
 
 async function ensureProfile(modelKey: string): Promise<ModelProfile | null> {
@@ -269,15 +290,6 @@ export async function sendCompare(threadId: string | null, text: string, attachm
     state = useApp.getState();
   }
   const activeThread = thread;
-  let webSearch: WebSearchSnapshot | undefined;
-  if (activeThread.webSearchEnabled !== false && normalizeWebQuery(text)) {
-    const controller = new AbortController();
-    registerRun('web:' + activeThread.id, activeThread.id, controller);
-    try {
-      webSearch = await findWebResults(text, controller.signal) || undefined;
-    } finally { unregisterRun('web:' + activeThread.id); }
-    if (!webSearch) return false;
-  }
   const now = Date.now();
   const groupId = uid('cmp');
   const userNode: MessageNode = {
@@ -288,7 +300,6 @@ export async function sendCompare(threadId: string | null, text: string, attachm
     id: uid('n'), threadId: activeThread.id, parentId: userNode.id, role: 'assistant', text: '', reasoning: '',
     attachments: [], status: 'streaming', createdAt: now + 1 + index, updatedAt: now + 1 + index,
     model: modelSnapshotFor(item.profile, item.connection), settingsSnapshot: { ...activeThread.generation }, compareGroupId: groupId,
-    ...(webSearch ? { webSearch } : {}),
   }));
   const firstMessage = !Object.values(state.nodes).some((node) => node.threadId === activeThread.id);
   const patch: Partial<Thread> = {
@@ -362,49 +373,130 @@ async function runAssistant(nodeId: string): Promise<void> {
 
   try {
     const path = getPath(initial.nodes, node.parentId);
-    let webSearch = node.webSearch;
-    const queryNode = [...path].reverse().find((item) => item.role === 'user');
-    if (!webSearch && thread.webSearchEnabled !== false && queryNode && normalizeWebQuery(queryNode.text)) {
-      webSearch = await findWebResults(queryNode.text, controller.signal) || undefined;
-      if (!webSearch || controller.signal.aborted) { flush('stopped'); return; }
-      useApp.getState().patchNode(nodeId, { webSearch });
-      await useApp.getState().saveNodeNow(nodeId);
-    }
     const settings = node.settingsSnapshot || thread.generation;
-    const baseContext = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
-    let context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project, web: webSearch });
-    if (webSearch?.status === 'used') {
-      const attachmentInfo = await attachmentInfoForPath(path, []);
-      const withWeb = estimateContext({ systemPrompt: context.instructions, references: context.references, webPrompt: context.webPrompt, path, profile, settings, attachmentInfo });
-      if (withWeb.known && withWeb.remaining !== undefined && withWeb.remaining < 0) {
-        webSearch = { ...webSearch, status: 'omitted' };
-        const omittedContext = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project, web: webSearch });
-        const omittedEstimate = estimateContext({ systemPrompt: omittedContext.instructions, references: omittedContext.references, webPrompt: omittedContext.webPrompt, path, profile, settings, attachmentInfo });
-        context = omittedEstimate.known && omittedEstimate.remaining !== undefined && omittedEstimate.remaining < 0 ? baseContext : omittedContext;
-        useApp.getState().patchNode(nodeId, { webSearch });
-        await useApp.getState().saveNodeNow(nodeId);
-      }
-    }
+    const context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
     const systemPrompt = context.systemPrompt;
+    const attachmentInfo = await attachmentInfoForPath(path, []);
+    const baseEstimate = estimateContext({ systemPrompt: context.instructions, references: context.references, path, profile, settings, attachmentInfo });
     let messages: ProviderMessage[];
     try { messages = await buildProviderMessages(path); } catch (error) { flush('error', errorText(error)); return; }
     if (controller.signal.aborted) { flush('stopped'); return; }
-    const input: ChatInput = {
-      connection, secret: secret || { apiKey: '', headers: {} }, modelId: snapshot.modelId,
-      profile, messages, systemPrompt, settings,
-    };
     const adapter = getAdapter(connection.protocol);
-    const result = await adapter.send(input, controller.signal, {
-      onText: (delta) => { text += delta; scheduleFlush(); },
-      onReasoning: (delta) => { reasoning += delta; scheduleFlush(); },
-      onUsage: (next) => { usage = next; scheduleFlush(); },
-      onFinish: (reason) => { finishReason = reason; scheduleFlush(); },
-    });
-    if (timer) { clearTimeout(timer); timer = null; }
-    text = result.text || text;
-    reasoning = result.reasoning || reasoning;
-    usage = result.usage || usage;
-    finishReason = result.finishReason || finishReason;
+    const searches: WebSearchSnapshot[] = [...(node.webSearches || [])];
+    let searchCount = searches.filter((item) => item.status !== 'searching').length;
+    let searchRounds = 0;
+    let canSearch = thread.webSearchEnabled !== false && profile.tools !== false;
+    const toolDefinitionTokens = estimateTokens(JSON.stringify(WEB_SEARCH_TOOL)) + 16;
+    if (canSearch && baseEstimate.known && baseEstimate.remaining !== undefined && baseEstimate.remaining < toolDefinitionTokens) canSearch = false;
+    const originalMessageCount = messages.length;
+    const extraTokens = (): number => messages.slice(originalMessageCount).reduce((total, message) => {
+      let tokens = estimateTokens(message.text) + 8;
+      for (const call of message.toolCalls || []) tokens += estimateTokens(call.name) + estimateTokens(call.arguments) + 12;
+      return total + tokens;
+    }, 0);
+    const updateSearches = async (next: WebSearchSnapshot[]): Promise<void> => {
+      searches.splice(0, searches.length, ...next);
+      useApp.getState().patchNode(nodeId, { webSearches: [...searches] });
+      await useApp.getState().saveNodeNow(nodeId);
+    };
+
+    for (let round = 0; ; round += 1) {
+      let offerTools = canSearch && searchRounds < MAX_WEB_SEARCH_ROUNDS && searchCount < MAX_WEB_SEARCHES;
+      let retriedWithoutTools = false;
+      const usageBeforeRound = usage;
+      const finishBeforeRound = finishReason;
+      const textBeforeRound = text;
+      const reasoningBeforeRound = reasoning;
+      let roundText = '';
+      let roundReasoning = '';
+      let roundUsage: Usage | undefined;
+      let roundFinishReason: string | undefined;
+      let result: Awaited<ReturnType<typeof adapter.send>>;
+      while (true) {
+        try {
+          const input: ChatInput = {
+            connection, secret: secret || { apiKey: '', headers: {} }, modelId: snapshot.modelId,
+            profile, messages, systemPrompt, settings,
+            ...(offerTools ? { tools: [WEB_SEARCH_TOOL] } : {}),
+          };
+          result = await adapter.send(input, controller.signal, {
+            onText: (delta) => { roundText += delta; text = textBeforeRound + roundText; scheduleFlush(); },
+            onReasoning: (delta) => { roundReasoning += delta; reasoning = reasoningBeforeRound + roundReasoning; scheduleFlush(); },
+            onUsage: (next) => { roundUsage = next; usage = addUsage(usageBeforeRound, roundUsage); scheduleFlush(); },
+            onFinish: (reason) => { roundFinishReason = reason; },
+          });
+          break;
+        } catch (error) {
+          if (offerTools && round === 0 && !retriedWithoutTools && isToolRejection(error)) {
+            retriedWithoutTools = true;
+            text = textBeforeRound;
+            reasoning = reasoningBeforeRound;
+            roundText = '';
+            roundReasoning = '';
+            roundUsage = undefined;
+            usage = usageBeforeRound;
+            canSearch = false;
+            offerTools = false;
+            await useApp.getState().updateModelProfile(profile.key, { tools: false });
+            useApp.getState().pushToast(profile.modelId + ' rejected tool calling. This reply continues without web search.', 'info');
+            continue;
+          }
+          throw error;
+        }
+      }
+      if (timer) { clearTimeout(timer); timer = null; }
+      roundText = result.text || roundText;
+      text = textBeforeRound + roundText;
+      roundReasoning = result.reasoning || roundReasoning;
+      reasoning = reasoningBeforeRound + roundReasoning;
+      usage = result.usage ? addUsage(usageBeforeRound, result.usage) : usage;
+      if (roundFinishReason === undefined && result.finishReason) roundFinishReason = result.finishReason;
+      const toolCalls = result.toolCalls || [];
+      flush();
+      if (!toolCalls.length) {
+        finishReason = roundFinishReason || finishBeforeRound;
+        break;
+      }
+      if (!offerTools) throw new Error('The model requested more web searches than allowed for this reply.');
+      searchRounds += 1;
+      messages.push({ role: 'assistant', text: roundText, toolCalls, ...(roundReasoning ? { reasoning: roundReasoning } : {}) });
+      for (const call of toolCalls) {
+        if (controller.signal.aborted) { flush('stopped'); return; }
+        if (call.name !== WEB_SEARCH_TOOL_NAME) {
+          messages.push({ role: 'tool', text: JSON.stringify({ error: 'Unknown tool. Only search_web is available.' }), toolCallId: call.id, toolName: call.name, isError: true });
+          continue;
+        }
+        const query = parseWebSearchArguments(call.arguments);
+        if (!query) {
+          messages.push({ role: 'tool', text: JSON.stringify({ status: 'failed', error: 'The search query was missing or invalid.' }), toolCallId: call.id, toolName: call.name, isError: true });
+          continue;
+        }
+        if (searchCount >= MAX_WEB_SEARCHES || !canSearch) {
+          messages.push({ role: 'tool', text: JSON.stringify({ status: 'limit', message: 'No more web searches are available for this reply. Answer using the results already gathered.' }), toolCallId: call.id, toolName: call.name, isError: true });
+          continue;
+        }
+        const pending: WebSearchSnapshot = { status: 'searching', query, searchedAt: Date.now(), sources: [] };
+        searches.push(pending);
+        await updateSearches([...searches]);
+        const found = await findWebResults(query, controller.signal);
+        if (!found) {
+          const stopped: WebSearchSnapshot = { ...pending, status: 'failed', error: 'Search was stopped.' };
+          await updateSearches(searches.map((item) => item === pending ? stopped : item));
+          flush('stopped');
+          return;
+        }
+        let snapshot = found;
+        messages.push({ role: 'tool', text: webSearchToolResult(snapshot), toolCallId: call.id, toolName: call.name, isError: snapshot.status === 'failed' });
+        if (snapshot.status === 'used' && baseEstimate.known && baseEstimate.remaining !== undefined && baseEstimate.remaining - toolDefinitionTokens - extraTokens() < 0) {
+          snapshot = { ...snapshot, status: 'omitted' };
+          messages[messages.length - 1] = { role: 'tool', text: webSearchToolResult(snapshot), toolCallId: call.id, toolName: call.name };
+          canSearch = false;
+        }
+        await updateSearches(searches.map((item) => item === pending ? snapshot : item));
+        searchCount += 1;
+      }
+    }
+    if (controller.signal.aborted) { flush('stopped'); return; }
     flush('complete');
     void maybeGenerateThreadTitle(node.threadId, nodeId);
   } catch (error) {
@@ -435,7 +527,7 @@ export async function retryNode(nodeId: string): Promise<boolean> {
     model = modelSnapshotFor(profile, connection);
   }
   state.patchNode(nodeId, {
-    text: '', reasoning: '', usage: undefined, finishReason: undefined, error: undefined,
+    text: '', reasoning: '', usage: undefined, finishReason: undefined, error: undefined, webSearch: undefined, webSearches: undefined,
     status: 'streaming', model, settingsSnapshot: { ...thread.generation },
   });
   await state.saveNodeNow(nodeId);
@@ -540,6 +632,7 @@ export async function previewRequest(threadId: string, modelKey?: string | null)
   const input: ChatInput = {
     connection, secret, modelId: profile.modelId,
     profile, messages, systemPrompt: context.systemPrompt, settings: thread.generation,
+    ...(thread.webSearchEnabled !== false && profile.tools !== false ? { tools: [WEB_SEARCH_TOOL] } : {}),
   };
   const request = getAdapter(connection.protocol).buildRequest(input);
   return {

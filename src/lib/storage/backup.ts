@@ -44,7 +44,7 @@ const threadSchema = z.object({
   webSearchEnabled: z.boolean().optional(),
 }).passthrough();
 const webSearchSchema = z.object({
-  status: z.enum(['used', 'empty', 'failed', 'omitted']), query: z.string().max(500), searchedAt: z.number(),
+  status: z.enum(['searching', 'used', 'empty', 'failed', 'omitted']), query: z.string().max(500), searchedAt: z.number(),
   sources: z.array(z.object({ title: z.string().max(180), url: z.string().max(2048), snippet: z.string().max(1200), source: z.string().max(80).optional() }).passthrough()).max(5),
   error: z.string().max(500).optional(),
 }).passthrough();
@@ -53,6 +53,7 @@ const nodeSchema = z.object({
   reasoning: z.string().optional(), attachments: z.array(z.string()), status: z.enum(['complete', 'streaming', 'error', 'stopped']),
   error: z.string().optional(), createdAt: z.number(), updatedAt: z.number(),
   webSearch: webSearchSchema.optional(),
+  webSearches: z.array(webSearchSchema).max(20).optional(),
 }).passthrough();
 const referenceSchema = z.object({ id: z.string(), threadId: z.string().optional(), projectId: z.string().optional(), title: z.string(), text: z.string(), enabled: z.boolean(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
 const promptSchema = z.object({ id: z.string(), title: z.string(), body: z.string(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
@@ -79,7 +80,7 @@ const connectionSchema = z.object({
 }).passthrough();
 const modelSchema = z.object({
   key: z.string(), connectionId: z.string(), modelId: z.string(), contextWindow: z.number().optional(), maxOutput: z.number().optional(),
-  vision: z.boolean().optional(), reasoning: z.boolean().optional(), inputPrice: z.number().optional(), outputPrice: z.number().optional(), updatedAt: z.number(),
+  vision: z.boolean().optional(), reasoning: z.boolean().optional(), tools: z.boolean().optional(), inputPrice: z.number().optional(), outputPrice: z.number().optional(), updatedAt: z.number(),
 }).passthrough();
 const attachmentSchema = z.object({
   id: z.string(), kind: z.enum(['image', 'text']), name: z.string(), mime: z.string(), size: z.number(),
@@ -106,7 +107,11 @@ function normalizeBackupPayload(input: BackupPayload): BackupPayload {
   const threads = structure.threads;
   const threadIds = new Set(threads.map((thread) => thread.id));
   const nodeById = new Map(input.nodes.map((node) => [node.id, node]));
-  const nodes = input.nodes.filter((node) => threadIds.has(node.threadId) && (!node.parentId || nodeById.get(node.parentId)?.threadId === node.threadId));
+  const nodes = input.nodes
+    .filter((node) => threadIds.has(node.threadId) && (!node.parentId || nodeById.get(node.parentId)?.threadId === node.threadId))
+    .map((node) => node.webSearches?.some((item) => item.status === 'searching')
+      ? { ...node, webSearches: node.webSearches.map((item) => item.status === 'searching' ? { ...item, status: 'failed' as const, error: 'The search was interrupted before this backup was saved.' } : item) }
+      : node);
   const references: Reference[] = [];
   for (const reference of input.references) {
     if (reference.threadId && threadIds.has(reference.threadId)) references.push({ ...reference, projectId: undefined });

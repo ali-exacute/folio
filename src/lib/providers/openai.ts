@@ -1,7 +1,7 @@
 import type { Connection, ModelInfo, SecretRecord, Usage } from '../../types';
 import type { ChatInput, ProviderAdapter, ProviderRequest, StreamHandlers, StreamState, StreamResult } from './types';
 import { authHeaders, resolveUrls } from './url';
-import { appendReasoning, appendText, baseHeaders, coalesceMessages, extractOpenAIContent, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
+import { addFullToolCall, appendReasoning, appendText, appendToolCallDelta, baseHeaders, coalesceMessages, extractOpenAIContent, fetchModelJson, inferModelHints, sendViaAdapter, setFinish, setUsage } from './shared';
 import { ProviderError, inStreamError } from './errors';
 import { resolvedReasoningEffort } from '../constants';
 
@@ -40,6 +40,16 @@ function handleEvent(event: { event: string; data: string }, state: StreamState)
     const delta = (choice.delta || choice.message || {}) as Record<string, unknown>;
     appendReasoning(state, extractReasoning(delta));
     appendText(state, extractOpenAIContent(delta.content));
+    const toolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls as Array<Record<string, unknown>> : [];
+    for (const toolCall of toolCalls) {
+      const fn = (toolCall.function || {}) as Record<string, unknown>;
+      const index = typeof toolCall.index === 'number' ? toolCall.index : 0;
+      appendToolCallDelta(state, String(index), {
+        id: typeof toolCall.id === 'string' ? toolCall.id : undefined,
+        name: typeof fn.name === 'string' ? fn.name : undefined,
+        arguments: typeof fn.arguments === 'string' ? fn.arguments : undefined,
+      });
+    }
     if (typeof choice.finish_reason === 'string') setFinish(state, choice.finish_reason);
   }
   setUsage(state, usageFrom(json));
@@ -53,6 +63,15 @@ function handleFull(json: unknown, state: StreamState): void {
   const message = (choice.message || {}) as Record<string, unknown>;
   appendReasoning(state, extractReasoning(message));
   appendText(state, extractOpenAIContent(message.content));
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls as Array<Record<string, unknown>> : [];
+  toolCalls.forEach((toolCall, index) => {
+    const fn = (toolCall.function || {}) as Record<string, unknown>;
+    addFullToolCall(state, 'full:' + index, {
+      id: typeof toolCall.id === 'string' ? toolCall.id : undefined,
+      name: typeof fn.name === 'string' ? fn.name : undefined,
+      arguments: fn.arguments,
+    });
+  });
   if (typeof choice.finish_reason === 'string') setFinish(state, choice.finish_reason);
   setUsage(state, usageFrom(obj));
 }
@@ -77,7 +96,19 @@ export const openaiAdapter: ProviderAdapter = {
     if (input.systemPrompt.trim()) messages.push({ role: 'system', content: input.systemPrompt });
     for (const message of coalesceMessages(input.messages)) {
       if (message.role === 'assistant') {
-        if (message.text.trim()) messages.push({ role: 'assistant', content: message.text });
+        if (message.toolCalls?.length) {
+          messages.push({
+            role: 'assistant', content: message.text.trim() ? message.text : null,
+            ...(message.reasoning ? { reasoning_content: message.reasoning } : {}),
+            tool_calls: message.toolCalls.map((call) => ({
+              id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments || '{}' },
+            })),
+          });
+        } else if (message.text.trim()) messages.push({ role: 'assistant', content: message.text });
+        continue;
+      }
+      if (message.role === 'tool') {
+        messages.push({ role: 'tool', tool_call_id: message.toolCallId, content: message.text });
         continue;
       }
       if (message.images?.length) {
@@ -103,6 +134,13 @@ export const openaiAdapter: ProviderAdapter = {
     if (maxTokens && maxTokens > 0) body.max_tokens = maxTokens;
     if (input.profile?.reasoning === true) {
       body.reasoning_effort = resolvedReasoningEffort(input.settings.reasoningEffort);
+    }
+    if (input.tools?.length) {
+      body.tools = input.tools.map((tool) => ({
+        type: 'function',
+        function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+      }));
+      body.tool_choice = 'auto';
     }
     return {
       url: urls.chatUrl(input.settings.stream),
@@ -131,6 +169,12 @@ export const openaiAdapter: ProviderAdapter = {
       const maxOutput = item.max_completion_tokens ?? item.max_output_tokens ?? item.max_tokens ?? top?.max_completion_tokens ?? item.max_output_tokens;
       const vision = typeof item.supports_vision === 'boolean' ? item.supports_vision : inputModalities ? inputModalities.includes('image') : hints.vision;
       const reasoning = typeof item.supports_reasoning === 'boolean' ? item.supports_reasoning : Array.isArray(item.supported_parameters) && item.supported_parameters.includes('reasoning') ? true : hints.reasoning;
+      const supportedParameters = Array.isArray(item.supported_parameters) ? item.supported_parameters as string[] : [];
+      const capabilities = item.capabilities as { function_calling?: unknown; tools?: unknown } | undefined;
+      const tools = typeof item.supports_tools === 'boolean' ? item.supports_tools
+        : typeof capabilities?.function_calling === 'boolean' ? capabilities.function_calling
+          : typeof capabilities?.tools === 'boolean' ? capabilities.tools
+            : supportedParameters.length ? supportedParameters.includes('tools') : undefined;
       models.push({
         id,
         name: typeof item.name === 'string' ? item.name : undefined,
@@ -138,6 +182,7 @@ export const openaiAdapter: ProviderAdapter = {
         maxOutput: typeof maxOutput === 'number' ? maxOutput : undefined,
         vision: typeof vision === 'boolean' ? vision : undefined,
         reasoning: typeof reasoning === 'boolean' ? reasoning : undefined,
+        tools,
       });
     }
     models.sort((a, b) => a.id.localeCompare(b.id));

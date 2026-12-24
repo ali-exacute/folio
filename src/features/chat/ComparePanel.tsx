@@ -3,6 +3,7 @@ import { useApp } from '../../store/app';
 import type { MessageNode } from '../../types';
 import { Markdown } from '../../components/Markdown';
 import { ReasoningPanel } from '../../components/Reasoning';
+import { WebSources } from '../../components/WebSources';
 import { getChildren } from '../../lib/chat/tree';
 import { stopThread } from '../../lib/chat/runtime';
 
@@ -36,6 +37,7 @@ export function ComparePanel({ threadId, parentId, groupId }: { threadId: string
       <div className="compare-grid">
         {columns.map((node) => {
           const streaming = node.status === 'streaming';
+          const webSearching = Boolean(node.webSearches?.some((item) => item.status === 'searching'));
           const isActive = thread?.activeLeafId === node.id;
           return (
             <article key={node.id} className={'compare-column' + (isActive ? ' is-active' : '') + (streaming ? ' is-streaming' : '')}>
@@ -47,7 +49,8 @@ export function ComparePanel({ threadId, parentId, groupId }: { threadId: string
                 {isActive ? <span className="compare-current"><Check size={13} /> Active</span> : null}
               </header>
               <ReasoningPanel reasoning={node.reasoning} streaming={streaming} hasText={Boolean(node.text)} />
-              {streaming && !node.text && !node.reasoning ? <div className="thinking-line"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token…</div> : null}
+              <WebSources web={node.webSearch} searches={node.webSearches} />
+              {streaming && !node.text && !node.reasoning && !webSearching ? <div className="thinking-line"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token…</div> : null}
               {node.text ? <Markdown text={node.text} className={streaming ? 'is-streaming' : ''} /> : null}
               {node.status === 'error' ? <div className="error-box" role="alert"><AlertCircle size={16} /><div><strong>Reply failed</strong><p>{node.error}</p></div></div> : null}
               {node.status === 'stopped' ? <div className="status-note">Stopped before completion.</div> : null}

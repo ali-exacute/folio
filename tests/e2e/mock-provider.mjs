@@ -4,8 +4,8 @@ const PORT = Number(process.env.MOCK_PORT || 4188);
 const requests = [];
 let failOnceUsed = false;
 const MODELS = [
-  { id: 'mock-reasoner', object: 'model', context_length: 128000, max_completion_tokens: 8192, supported_parameters: ['reasoning'], architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
-  { id: 'mock-gateway', object: 'model', context_window: 96000, max_output_tokens: 8192, supports_reasoning: true, supports_vision: true, input_modalities: ['text', 'image'], output_modalities: ['text'] },
+  { id: 'mock-reasoner', object: 'model', context_length: 128000, max_completion_tokens: 8192, supported_parameters: ['reasoning', 'tools'], architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
+  { id: 'mock-gateway', object: 'model', context_window: 96000, max_output_tokens: 8192, supports_reasoning: true, supports_vision: true, supports_tools: true, input_modalities: ['text', 'image'], output_modalities: ['text'] },
   { id: 'mock-fast', object: 'model', context_length: 32000, max_completion_tokens: 4096, architecture: { input_modalities: ['text'], output_modalities: ['text'] } },
   { id: 'mock-vision', object: 'model', context_length: 64000, max_completion_tokens: 4096, architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } },
 ];
@@ -13,8 +13,26 @@ const MODELS = [
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ANSWER = 'Here is a **streamed** answer.\n\n- first bullet\n- second bullet with `inline code`\n\n```js\nconst ok = true;\nconsole.log(ok ? "yes" : "no");\n```\n\n| Step | Value |\n| --- | --- |\n| one | 1 |\n| two | 2 |\n\nFinally a [link](https://example.com) and the marker END_OF_MOCK.';
 const HTML_ANSWER = 'Here is a static artifact.\n\n```html\n<!doctype html>\n<html><body>\n<h1 id="artifact-safe">Hello artifact</h1>\n<script>document.body.dataset.scriptRan = "yes"; fetch("https://evil.invalid/leak");</script>\n<img src="https://example.com/remote.png" alt="Remote">\n<form><input name="secret"><button>Send</button></form>\n</body></html>\n```\n\nEND_OF_MOCK.';
+const WEB_ANSWER = 'The [example web note](https://example.org/web-note) says the Mwmbl excerpt supports this reply. END_OF_MOCK.';
 const TITLE_MARKER = 'Folio thread title generator.';
 const TITLE = 'Mock conversation title';
+const WEB_QUERY = 'example web note';
+
+function asksForWebSearch(prompt) {
+  return /search the web for the example note/i.test(prompt);
+}
+
+function openAIHasToolResult(body) {
+  return Array.isArray(body.messages) && body.messages.some((message) => message.role === 'tool');
+}
+
+function anthropicHasToolResult(body) {
+  return Array.isArray(body.messages) && body.messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === 'tool_result'));
+}
+
+function geminiHasToolResult(body) {
+  return Array.isArray(body.contents) && body.contents.some((content) => Array.isArray(content.parts) && content.parts.some((part) => part.functionResponse));
+}
 
 function isTitleRequest(body) {
   const openai = Array.isArray(body.messages) && body.messages[0]?.role === 'system' && String(body.messages[0].content || '').startsWith(TITLE_MARKER);
@@ -62,6 +80,7 @@ async function streamOpenAI(req, res, body) {
   if (prompt.includes('unsupported-param')) { json(res, 400, errorPayload('Unsupported parameter: reasoning_effort')); return; }
   if (prompt.includes('bad-key')) { json(res, 401, errorPayload('Invalid API key provided.')); return; }
   cors(res);
+  if (prompt.includes('reject-tools') && Array.isArray(body.tools) && body.tools.length > 0) { json(res, 400, errorPayload('Tools are not supported by this model.')); return; }
   if (isTitleRequest(body)) {
     json(res, 200, {
       id: 'chatcmpl-title', object: 'chat.completion', model: body.model,
@@ -70,10 +89,37 @@ async function streamOpenAI(req, res, body) {
     });
     return;
   }
+  const toolResult = openAIHasToolResult(body);
+  const searchRound = asksForWebSearch(prompt) && Array.isArray(body.tools) && body.tools.length > 0 && !toolResult;
+  const finalAnswer = toolResult ? WEB_ANSWER : prompt.includes('artifact-html') ? HTML_ANSWER : ANSWER;
+  if (searchRound) {
+    if (!body.stream) {
+      json(res, 200, {
+        id: 'chatcmpl-mock', object: 'chat.completion', model: body.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_mock_search', type: 'function', function: { name: 'search_web', arguments: JSON.stringify({ query: WEB_QUERY }) } }] }, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    const sendTool = (payload) => res.write('data: ' + JSON.stringify(payload) + '\n\n');
+    sendTool({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_mock_search', type: 'function', function: { name: 'search_web', arguments: '' } }] }, finish_reason: null }] });
+    const args = JSON.stringify({ query: WEB_QUERY });
+    for (const piece of args.match(/.{1,8}/g) || []) {
+      sendTool({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: piece } }] }, finish_reason: null }] });
+      await sleep(8);
+      if (res.writableEnded) return;
+    }
+    sendTool({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+    sendTool({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+    res.write('data: [DONE]\n\n');
+    res.end();
+    return;
+  }
   if (!body.stream) {
     json(res, 200, {
       id: 'chatcmpl-mock', object: 'chat.completion', model: body.model,
-      choices: [{ index: 0, message: { role: 'assistant', content: ANSWER, reasoning_content: 'Planning a compact answer. ' }, finish_reason: 'stop' }],
+      choices: [{ index: 0, message: { role: 'assistant', content: finalAnswer, reasoning_content: 'Planning a compact answer. ' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 120, completion_tokens: 80, total_tokens: 200 },
     });
     return;
@@ -91,7 +137,7 @@ async function streamOpenAI(req, res, body) {
     send({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'Planning a compact answer. ' }, finish_reason: null }] });
   }
   if (slow) await sleep(120);
-  const answer = prompt.includes('artifact-html') ? HTML_ANSWER : ANSWER;
+  const answer = finalAnswer;
   const pieces = answer.match(/.{1,14}/gs) || [];
   for (const piece of pieces) {
     send({ id: 'chatcmpl-mock', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: piece }, finish_reason: null }] });
@@ -113,8 +159,30 @@ async function streamAnthropic(req, res, body) {
     json(res, 200, { id: 'msg_title', type: 'message', role: 'assistant', content: [{ type: 'text', text: TITLE }], stop_reason: 'end_turn', usage: { input_tokens: 20, output_tokens: 4 } });
     return;
   }
+  const toolResult = anthropicHasToolResult(body);
+  const searchRound = asksForWebSearch(prompt) && Array.isArray(body.tools) && body.tools.length > 0 && !toolResult;
+  const finalAnswer = toolResult ? WEB_ANSWER : ANSWER;
+  if (searchRound) {
+    if (!body.stream) {
+      json(res, 200, { id: 'msg_mock', type: 'message', role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_mock_search', name: 'search_web', input: { query: WEB_QUERY } }], stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 } });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    const send = (event, payload) => { res.write('event: ' + event + '\ndata: ' + JSON.stringify({ type: event, ...payload }) + '\n\n'); };
+    send('message_start', { message: { id: 'msg_mock', usage: { input_tokens: 100, output_tokens: 1 } } });
+    send('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_mock_search', name: 'search_web', input: {} } });
+    for (const piece of JSON.stringify({ query: WEB_QUERY }).match(/.{1,8}/g) || []) {
+      send('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: piece } });
+      await sleep(8);
+    }
+    send('content_block_stop', { index: 0 });
+    send('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } });
+    send('message_stop', {});
+    res.end();
+    return;
+  }
   if (!body.stream) {
-    json(res, 200, { id: 'msg_mock', type: 'message', role: 'assistant', content: [{ type: 'thinking', thinking: 'Planning a compact answer. ' }, { type: 'text', text: ANSWER }], stop_reason: 'end_turn', usage: { input_tokens: 120, output_tokens: 80 } });
+    json(res, 200, { id: 'msg_mock', type: 'message', role: 'assistant', content: [{ type: 'thinking', thinking: 'Planning a compact answer. ' }, { type: 'text', text: finalAnswer }], stop_reason: 'end_turn', usage: { input_tokens: 120, output_tokens: 80 } });
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
@@ -124,7 +192,7 @@ async function streamAnthropic(req, res, body) {
   for (const piece of ['Planning ', 'a compact ', 'answer. ']) { send('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: piece } }); await sleep(10); }
   send('content_block_stop', { index: 0 });
   send('content_block_start', { index: 1, content_block: { type: 'text', text: '' } });
-  for (const piece of (ANSWER.match(/.{1,16}/gs) || [])) { send('content_block_delta', { index: 1, delta: { type: 'text_delta', text: piece } }); await sleep(8); }
+  for (const piece of (finalAnswer.match(/.{1,16}/gs) || [])) { send('content_block_delta', { index: 1, delta: { type: 'text_delta', text: piece } }); await sleep(8); }
   send('content_block_stop', { index: 1 });
   send('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 80 } });
   send('message_stop', {});
@@ -146,14 +214,27 @@ async function streamGemini(req, res, body) {
     return;
   }
   const text = (body.contents || []).flatMap((content) => (content.parts || []).map((part) => part.text || '')).join(' ');
+  const toolResult = geminiHasToolResult(body);
+  const searchRound = asksForWebSearch(text) && Array.isArray(body.tools) && body.tools.length > 0 && !toolResult;
+  const finalAnswer = toolResult ? WEB_ANSWER : ANSWER;
+  if (searchRound) {
+    if (!req.url.includes('streamGenerateContent')) {
+      json(res, 200, { candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'search_web', args: { query: WEB_QUERY } }, thoughtSignature: 'mock-thought-signature' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 } });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+    res.write('data: ' + chunk({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'search_web', args: { query: WEB_QUERY } }, thoughtSignature: 'mock-thought-signature' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20, totalTokenCount: 120 } }) + '\n\n');
+    res.end();
+    return;
+  }
   if (!req.url.includes('streamGenerateContent')) {
-    json(res, 200, { candidates: [{ content: { role: 'model', parts: [{ text: ANSWER }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 80, totalTokenCount: 200 } });
+    json(res, 200, { candidates: [{ content: { role: 'model', parts: [{ text: finalAnswer }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 80, totalTokenCount: 200 } });
     return;
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
   res.write('data: ' + chunk({ candidates: [{ content: { role: 'model', parts: [{ text: 'Planning ', thought: true }] } }] }) + '\n\n');
   await sleep(10);
-  for (const piece of (ANSWER.match(/.{1,16}/gs) || [])) {
+  for (const piece of (finalAnswer.match(/.{1,16}/gs) || [])) {
     res.write('data: ' + chunk({ candidates: [{ content: { role: 'model', parts: [{ text: piece }] } }] }) + '\n\n');
     await sleep(8);
   }

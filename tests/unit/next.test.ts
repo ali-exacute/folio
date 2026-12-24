@@ -85,13 +85,22 @@ describe('backup v1 migration and v2 extensions', () => {
     expect(parsed.payload.nodes.map((item) => item.id)).not.toContain('n3');
   });
   it('keeps web search snapshots and the per-thread Web preference', () => {
-    const assistant = { ...node, id: 'n2', parentId: 'n1', role: 'assistant' as const, text: 'Grounded reply', webSearch: { status: 'used' as const, query: 'example', searchedAt: 10, sources: [{ title: 'Example', url: 'https://example.org/note', snippet: 'Excerpt' }] } };
+    const assistant = {
+      ...node, id: 'n2', parentId: 'n1', role: 'assistant' as const, text: 'Grounded reply',
+      webSearch: { status: 'used' as const, query: 'example', searchedAt: 10, sources: [{ title: 'Example', url: 'https://example.org/note', snippet: 'Excerpt' }] },
+      webSearches: [
+        { status: 'used' as const, query: 'example', searchedAt: 10, sources: [{ title: 'Example', url: 'https://example.org/note', snippet: 'Excerpt' }] },
+        { status: 'searching' as const, query: 'interrupted', searchedAt: 11, sources: [] },
+      ],
+    };
     const raw = { ...base, version: 2, threads: [thread({ activeLeafId: 'n2', webSearchEnabled: false })], nodes: [node, assistant] };
     const parsed = parseBackup(JSON.stringify(raw));
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.payload.threads[0].webSearchEnabled).toBe(false);
     expect(parsed.payload.nodes[1].webSearch?.sources[0].url).toBe('https://example.org/note');
+    expect(parsed.payload.nodes[1].webSearches?.[0].query).toBe('example');
+    expect(parsed.payload.nodes[1].webSearches?.[1]).toMatchObject({ status: 'failed', query: 'interrupted' });
   });
   it('strips credential-looking query parameters from non-secret backups', async () => {
     expect(isSensitiveQueryKey('apiKey')).toBe(true);

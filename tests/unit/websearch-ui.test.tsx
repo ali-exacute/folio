@@ -25,4 +25,25 @@ describe('WebSources', () => {
     render(<WebSources web={{ ...base, sources: [{ title: 'Bad', url: 'javascript:alert(1)', snippet: 'no' }] }} />);
     expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
+
+  it('shows multiple model-requested searches, progress and unique source counts', () => {
+    const second: WebSearchSnapshot = {
+      ...base, query: 'second query', searchedAt: 2,
+      sources: [
+        base.sources[0],
+        { title: 'Another note', url: 'https://example.org/other', snippet: 'Second excerpt.' },
+      ],
+    };
+    const { container, rerender } = render(<WebSources searches={[{ status: 'searching', query: 'current query', searchedAt: 3, sources: [] }, base, second]} />);
+    expect(container.querySelector('.web-search-status.is-searching')).toHaveTextContent('Searching the web with Mwmbl');
+    expect(container.querySelector('.web-sources summary')).toHaveTextContent('Web sources');
+    expect(container.querySelector('.web-source-count')).toHaveTextContent('2');
+    expect(container).toHaveTextContent('Mwmbl · “quiet search”');
+    expect(container).toHaveTextContent('Mwmbl · “second query”');
+    expect(container.querySelectorAll('.web-source-row a')).toHaveLength(3);
+
+    rerender(<WebSources searches={[{ ...base, status: 'failed', error: 'Mwmbl is busy.' }]} />);
+    expect(container.querySelector('.web-search-status')).toHaveTextContent('Web search was unavailable');
+    expect(container.querySelector('.web-search-status')).toHaveTextContent('Mwmbl is busy.');
+  });
 });

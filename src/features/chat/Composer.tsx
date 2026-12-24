@@ -151,6 +151,7 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   const workspaceModelKey = workspace?.defaultModelKey && models[workspace.defaultModelKey] ? workspace.defaultModelKey : null;
   const modelKey = thread?.currentModelKey || workspaceModelKey || ui.lastModelKey;
   const model = modelKey ? models[modelKey] : undefined;
+  const webUnavailable = model?.tools === false;
   const effort = resolvedReasoningEffort(thread?.generation.reasoningEffort ?? pendingEffort);
   const showEffort = Boolean(model && model.reasoning !== false);
   const compareNames = compareMode.modelKeys.map((key) => models[key]?.modelId || 'Missing model');
@@ -499,7 +500,7 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
           <div className="composer-tools">
             <button type="button" className="icon-btn" onClick={() => setAttachOpen(true)} disabled={archived || connections.length === 0} title="Attach from clipboard" aria-label="Attach from clipboard"><Paperclip size={18} /></button>
             <button type="button" className="icon-btn" onClick={startPromptMenu} disabled={archived || Boolean(editing) || connections.length === 0} title="Saved prompts" aria-label="Saved prompts"><BookOpen size={18} /></button>
-            <button type="button" className={'web-toggle' + (webEnabled ? ' is-active' : '')} aria-pressed={webEnabled} aria-label={'Web search ' + (webEnabled ? 'on' : 'off')} onClick={() => void toggleWebSearch()} disabled={archived} title={webEnabled ? 'Web search is on. The latest message is sent to Mwmbl. Click to turn it off.' : 'Web search is off. Click to search with Mwmbl.'}><Globe size={16} /><span>Web</span></button>
+            <button type="button" className={'web-toggle' + (webEnabled ? ' is-active' : '')} aria-pressed={webEnabled} aria-label={'Web search ' + (webEnabled ? 'on' : 'off')} onClick={() => void toggleWebSearch()} disabled={archived} title={webUnavailable ? 'This model is marked as not supporting tool calling, so Web search will be skipped. Set Tools to Auto or Yes in the Inspector if it does.' : webEnabled ? 'Web search is on. The model can search Mwmbl when it needs current information. Click to turn it off.' : 'Web search is off. No message text is sent to Mwmbl. Click to let the model search.'}><Globe size={16} /><span>Web</span></button>
             <button type="button" className={'compare-toggle' + (compareMode.enabled ? ' is-active' : '')} onClick={() => setComparePickerOpen(true)} disabled={archived || Boolean(editing) || connections.length === 0} title="Compare models" aria-label="Compare models"><GitCompare size={16} /><span>Compare</span></button>
             {showEffort ? (
               <EffortMenu value={effort} disabled={archived} onChange={(next) => { if (thread) void updateGeneration(thread.id, { reasoningEffort: next }); else setPendingEffort(next); }} />

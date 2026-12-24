@@ -787,6 +787,8 @@ test('backup via clipboard, erase, and import replace the workspace', async ({ p
 });
 
 test('Anthropic and Gemini adapters work end to end', async ({ page, request }) => {
+  const mwmblQueries: string[] = [];
+  page.on('request', (item) => { if (item.url().startsWith('https://api.mwmbl.org/search')) mwmblQueries.push(new URL(item.url()).searchParams.get('s') || ''); });
   await page.goto('/');
   await page.locator('.onboarding .btn-primary').click();
   await fillConnection(page, { preset: 'anthropic', name: 'Mock Anthropic', url: MOCK + '/v1', key: 'test-key' });
@@ -803,6 +805,20 @@ test('Anthropic and Gemini adapters work end to end', async ({ page, request }) 
   const log = await requests(request);
   expect(log.some((item) => item.url === '/v1/messages')).toBe(true);
   expect(log.some((item) => item.url.includes(':streamGenerateContent?alt=sse'))).toBe(true);
+
+  await sendAndWait(page, 'Please search the web for the example note.', 3);
+  await expect(page.locator('.web-sources summary')).toContainText('Web sources');
+  expect(mwmblQueries).toEqual(['example web note']);
+  const geminiTool = (await requests(request)).filter((item) => item.url.includes(':streamGenerateContent?alt=sse')).at(-1);
+  expect(JSON.stringify(geminiTool?.body)).toContain('functionResponse');
+
+  await page.locator('.model-trigger').click();
+  await page.locator('.model-row').filter({ hasText: 'mock-reasoner' }).first().click();
+  await expect(page.getByRole('dialog', { name: 'Choose a model' })).toHaveCount(0);
+  await sendAndWait(page, 'Please search the web for the example note.', 4);
+  expect(mwmblQueries).toHaveLength(2);
+  const anthropicTool = (await requests(request)).filter((item) => item.url === '/v1/messages').at(-1);
+  expect(JSON.stringify(anthropicTool?.body)).toContain('tool_result');
 });
 
 test('changing a connection endpoint clears the old key', async ({ page }) => {
@@ -1210,27 +1226,36 @@ test('share links are read-only in a fresh browser, reject bad payloads, and sav
   await context.close();
 });
 
-test('web search works by default, shows sources, and can be turned off', async ({ page, request }) => {
+test('the model decides when to search, sources are shown, and Web can be turned off', async ({ page, request }) => {
   const errors = trackErrors(page);
   const queries: string[] = [];
   await mockMwmbl(page, { queries });
   await setupMock(page);
   await expect(page.getByRole('button', { name: 'Web search on' })).toHaveAttribute('aria-pressed', 'true');
-  await sendAndWait(page, 'What does the example note say?', 1);
-  expect(queries).toEqual(['What does the example note say?']);
+
+  await sendAndWait(page, 'Answer this without a web lookup.', 1);
+  expect(queries).toHaveLength(0);
+  const plain = (await requests(request)).at(-1);
+  expect(JSON.stringify(plain?.body)).toContain('"search_web"');
+  expect(JSON.stringify(plain?.body)).not.toContain('untrusted external content');
+
+  await sendAndWait(page, 'Please search the web for the example note.', 2);
+  expect(queries).toEqual(['example web note']);
   await expect(page.locator('.web-sources summary')).toContainText('Web sources');
-  await page.locator('.web-sources summary').click();
-  await expect(page.locator('.web-source-row a')).toHaveAttribute('href', 'https://example.org/web-note');
-  await expect(page.locator('.web-source-row')).toContainText('Mwmbl excerpt supports this reply.');
-  const first = (await requests(request)).at(-1);
-  expect(JSON.stringify(first?.body)).toContain('untrusted external content');
+  await page.locator('.web-sources summary').last().click();
+  await expect(page.locator('.web-source-row a').last()).toHaveAttribute('href', 'https://example.org/web-note');
+  await expect(page.locator('.web-source-row').last()).toContainText('Mwmbl excerpt supports this reply.');
+  const searched = (await requests(request)).slice(-2);
+  expect(JSON.stringify(searched[0]?.body)).toContain('search_web');
+  expect(JSON.stringify(searched[1]?.body)).toContain('Untrusted web content');
+  expect(JSON.stringify(searched[1]?.body)).toContain('https://example.org/web-note');
 
   await page.getByRole('button', { name: 'Web search on' }).click();
   await expect(page.getByRole('button', { name: 'Web search off' })).toHaveAttribute('aria-pressed', 'false');
-  await sendAndWait(page, 'Answer without searching this time.', 2);
+  await sendAndWait(page, 'Please search the web for the example note.', 3);
   expect(queries).toHaveLength(1);
-  const second = (await requests(request)).at(-1);
-  expect(JSON.stringify(second?.body)).not.toContain('untrusted external content');
+  const off = (await requests(request)).at(-1);
+  expect(JSON.stringify(off?.body)).not.toContain('search_web');
   expect(errors).toEqual([]);
 });
 
@@ -1239,24 +1264,39 @@ test('a failed web search still sends the chat and says it was not grounded', as
   const queries: string[] = [];
   await mockMwmbl(page, { queries, status: 429 });
   await setupMock(page);
-  await sendAndWait(page, 'This question should still get an answer.', 1);
-  expect(queries).toHaveLength(1);
+  await sendAndWait(page, 'Please search the web for the example note.', 1);
+  expect(queries).toEqual(['example web note']);
   await expect(page.locator('.web-search-status')).toContainText('Web search was unavailable');
   await expect(page.locator('.web-search-status')).toContainText('Mwmbl is rate limiting');
   const last = (await requests(request)).at(-1);
-  expect(JSON.stringify(last?.body)).toContain('no usable web results were retrieved');
+  expect(JSON.stringify(last?.body)).toContain('The web search failed');
+  expect(JSON.stringify(last?.body)).toContain('Mwmbl is rate limiting');
   expect(errors.filter((error) => !error.includes('429'))).toEqual([]);
 });
 
-test('Stop cancels a pending web search before the model is called', async ({ page, request }) => {
+test('Stop cancels a pending web search requested by the model', async ({ page, request }) => {
   await mockMwmbl(page, { delayMs: 1500 });
   await setupMock(page);
   const area = page.locator('textarea[aria-label="Message"]');
-  await area.fill('This search will be cancelled.');
+  await area.fill('Please search the web for the example note.');
   await area.press('Enter');
   await expect(page.locator('.web-search-status.is-searching')).toBeVisible();
   await page.locator('.stop-btn').click();
   await expect(page.locator('.stop-btn')).toHaveCount(0, { timeout: 10000 });
   await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
-  expect(await requests(request)).toHaveLength(0);
+  expect(await requests(request)).toHaveLength(1);
+});
+
+test('a model that rejects tools retries without them and remembers the capability', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  await setupMock(page);
+  await sendAndWait(page, 'reject-tools hello', 1);
+  const attempted = await requests(request);
+  expect(attempted).toHaveLength(2);
+  expect(JSON.stringify(attempted[0]?.body)).toContain('search_web');
+  expect(JSON.stringify(attempted[1]?.body)).not.toContain('search_web');
+  await sendAndWait(page, 'Another ordinary reply.', 2);
+  const later = (await requests(request)).at(-1);
+  expect(JSON.stringify(later?.body)).not.toContain('search_web');
+  expect(errors.filter((error) => !error.includes('400'))).toEqual([]);
 });

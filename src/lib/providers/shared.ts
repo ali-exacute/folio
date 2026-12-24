@@ -5,7 +5,35 @@ import { SSEParser } from './sse';
 import { resolveUrls, authHeaders } from './url';
 
 export function createStreamState(handlers: StreamHandlers): StreamState {
-  return { text: '', reasoning: '', sawData: false, handlers };
+  return { text: '', reasoning: '', sawData: false, handlers, toolCalls: [], toolCallIndex: {} };
+}
+
+/** Accumulate one provider's streamed function call. Keys are per-round; IDs come from the provider. */
+export function appendToolCallDelta(
+  state: StreamState,
+  key: string,
+  delta: { id?: string; name?: string; arguments?: string; signature?: string },
+): void {
+  let index = state.toolCallIndex[key];
+  if (index === undefined) {
+    index = state.toolCalls.length;
+    state.toolCallIndex[key] = index;
+    state.toolCalls.push({ id: delta.id || 'call_' + Date.now() + '_' + index, name: '', arguments: '' });
+  }
+  const call = state.toolCalls[index];
+  if (delta.id) call.id = delta.id;
+  if (delta.name) call.name += delta.name;
+  if (delta.arguments) call.arguments += delta.arguments;
+  if (delta.signature) call.signature = delta.signature;
+}
+
+export function addFullToolCall(
+  state: StreamState,
+  key: string,
+  call: { id?: string; name?: string; arguments?: unknown; signature?: string },
+): void {
+  const args = typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments ?? {});
+  appendToolCallDelta(state, key, { id: call.id, name: call.name || 'unknown', arguments: args, signature: call.signature });
 }
 
 export function appendText(state: StreamState, delta: unknown): void {
@@ -47,8 +75,12 @@ export function setFinish(state: StreamState, reason: string | null | undefined)
 }
 
 export function resultFromState(state: StreamState, label: string): StreamResult {
-  if (!state.sawData && !state.text && !state.reasoning) throw emptyResponseError(label);
-  return { text: state.text, reasoning: state.reasoning, usage: state.usage, finishReason: state.finishReason };
+  if (!state.sawData && !state.text && !state.reasoning && !state.toolCalls.length) throw emptyResponseError(label);
+  const toolCalls = state.toolCalls.filter((call) => call.name);
+  return {
+    text: state.text, reasoning: state.reasoning, usage: state.usage, finishReason: state.finishReason,
+    ...(toolCalls.length ? { toolCalls } : {}),
+  };
 }
 
 export function baseHeaders(connection: ChatInput['connection'], secret: ChatInput['secret']): Record<string, string> {
@@ -174,11 +206,19 @@ export function coalesceMessages(messages: ChatInput['messages']): ChatInput['me
   const out: ChatInput['messages'] = [];
   for (const message of messages) {
     const last = out[out.length - 1];
-    if (last && last.role === message.role) {
+    const structured = message.role === 'tool' || message.toolCalls?.length || last?.role === 'tool' || last?.toolCalls?.length;
+    if (last && !structured && last.role === message.role) {
       last.text = [last.text, message.text].filter((part) => part && part.trim()).join('\n\n');
       if (message.images?.length) last.images = [...(last.images || []), ...message.images];
     } else {
-      out.push({ role: message.role, text: message.text, images: message.images ? [...message.images] : undefined });
+      out.push({
+        role: message.role, text: message.text, images: message.images ? [...message.images] : undefined,
+        ...(message.toolCalls ? { toolCalls: message.toolCalls.map((call) => ({ ...call })) } : {}),
+        ...(message.toolCallId ? { toolCallId: message.toolCallId } : {}),
+        ...(message.toolName ? { toolName: message.toolName } : {}),
+        ...(message.isError ? { isError: true } : {}),
+        ...(message.reasoning ? { reasoning: message.reasoning } : {}),
+      });
     }
   }
   return out;

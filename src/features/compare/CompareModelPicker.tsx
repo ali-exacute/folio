@@ -21,7 +21,7 @@ export function CompareModelPicker({ open, onClose }: { open: boolean; onClose: 
     const cached = modelCache[connection.id] || [];
     const profileModels = Object.values(models).filter((model) => model.connectionId === connection.id);
     const seen = new Set<string>();
-    const merged = [...cached.map((model) => ({ key: connection.id + '::' + model.id, modelId: model.id, vision: model.vision, reasoning: model.reasoning })), ...profileModels.map((model) => ({ key: model.key, modelId: model.modelId, vision: model.vision, reasoning: model.reasoning }))];
+    const merged = [...cached.map((model) => ({ key: connection.id + '::' + model.id, modelId: model.id, vision: model.vision, reasoning: model.reasoning, tools: model.tools })), ...profileModels.map((model) => ({ key: model.key, modelId: model.modelId, vision: model.vision, reasoning: model.reasoning, tools: model.tools }))];
     const unique = merged.filter((model) => { if (seen.has(model.key)) return false; seen.add(model.key); return true; });
     return { connection, models: unique };
   }).filter((group) => group.models.length > 0), [connections, models, modelCache]);
@@ -67,6 +67,7 @@ export function CompareModelPicker({ open, onClose }: { open: boolean; onClose: 
                     <span className="compare-model-id">{model.modelId}</span>
                     {model.vision ? <span className="compare-tag">vision</span> : null}
                     {model.reasoning ? <span className="compare-tag">reasoning</span> : null}
+                    {model.tools ? <span className="compare-tag">tools</span> : null}
                   </button>
                 );
               })}
