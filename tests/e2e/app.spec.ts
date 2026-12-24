@@ -60,6 +60,25 @@ async function waitIdle(page: Page) {
   await expect(page.locator('.message-assistant .markdown.is-streaming')).toHaveCount(0, { timeout: 20000 });
 }
 
+async function storedThreadTitles(page: Page): Promise<string[]> {
+  return await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('folio-db');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      return await new Promise<string[]>((resolve, reject) => {
+        const request = db.transaction('threads', 'readonly').objectStore('threads').getAll();
+        request.onsuccess = () => resolve(request.result.map((thread: { title: string }) => thread.title));
+        request.onerror = () => reject(request.error);
+      });
+    } finally {
+      db.close();
+    }
+  });
+}
+
 async function openSettings(page: Page) {
   await page.getByRole('button', { name: 'Open settings' }).click();
   await page.locator('.settings-view').waitFor();
@@ -262,7 +281,9 @@ test('auto-title uses the selected model on low and a manual rename wins', async
   const dialog = page.getByRole('dialog', { name: 'Rename thread' });
   await dialog.locator('input').fill('My own title');
   await dialog.getByRole('button', { name: 'Rename' }).click();
+  await expect(dialog).toHaveCount(0);
   await expect(page.locator('.topbar-thread-title')).toHaveText('My own title');
+  await expect.poll(async () => (await storedThreadTitles(page)).includes('My own title')).toBe(true);
   await page.reload();
   await expect(page.locator('.topbar-thread-title')).toHaveText('My own title');
   expect(errors).toEqual([]);
@@ -792,6 +813,8 @@ test.describe('mobile', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.getByRole('button', { name: 'Open threads' }).click();
     await expect(page.locator('.sidebar')).toHaveClass(/is-open/);
+    // The drawer slides in; wait for it to settle before measuring the drag start point.
+    await expect.poll(async () => Math.abs((await page.locator('.sidebar').boundingBox())?.x ?? -999)).toBeLessThan(1);
     const sidebarBox = await page.locator('.sidebar').boundingBox();
     if (sidebarBox) {
       await page.mouse.move(sidebarBox.x + sidebarBox.width - 24, sidebarBox.y + 180);

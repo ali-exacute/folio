@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  # actions/configure-pages reads the Pages site through the API in the build job.
+  pages: read
 
 concurrency:
   group: pages
