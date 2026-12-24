@@ -91,12 +91,13 @@ try {
   const offlineError = await page.locator('.error-box').innerText();
   await page.context().setOffline(false);
   const onlineArea = page.locator('textarea[aria-label="Message"]');
-  const assistantCount = await page.locator('.message-assistant').count();
+  const replyCount = await page.locator('.message-assistant .markdown').count();
   await onlineArea.fill('Subpath online after offline');
   await onlineArea.press('Enter');
-  await page.waitForFunction((count) => document.querySelectorAll('.message-assistant').length > count, assistantCount, { timeout: 20000 });
-  await page.locator('.message-assistant .markdown').last().waitFor({ timeout: 20000 });
-  await page.getByText('END_OF_MOCK', { exact: false }).last().waitFor({ timeout: 20000 });
+  await page.waitForFunction((count) => {
+    const replies = document.querySelectorAll('.message-assistant .markdown');
+    return replies.length > count && (replies[replies.length - 1].textContent || '').includes('END_OF_MOCK');
+  }, replyCount, { timeout: 20000 });
   const requests = await (await fetch('http://127.0.0.1:4188/__requests')).json();
   const providerReached = requests.some((item) => JSON.stringify(item.body).includes('Subpath online after offline'));
   console.log('path:', await page.evaluate(() => location.pathname));
