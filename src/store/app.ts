@@ -3,7 +3,7 @@ import type {
   AppView, Artifact, ArtifactKind, ArtifactOrigin, ArtifactVersion, CompareView, Connection, GenerationSettings, MessageNode, ModelInfo, ModelProfile,
   Folder, GitHubConfig, LoadedSkill, Project, Prompt, Reference, SecretRecord, SharePayload, SkillDraft, Thread, UiSettings, Workspace,
 } from '../types';
-import { ACTIVE_WORKSPACE_KEY, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME, UI_KEY, defaultGeneration, defaultUiSettings } from '../lib/constants';
+import { ACTIVE_WORKSPACE_KEY, DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME, UI_KEY, defaultGeneration, defaultUiSettings } from '../lib/constants';
 import { modelProfileKey, uid } from '../lib/id';
 import { titleFromText } from '../lib/text';
 import {
@@ -19,6 +19,7 @@ import { abortAllRuns, abortThreadRuns } from '../lib/chat/runRegistry';
 import { getChildren, getPath, latestDescendant } from '../lib/chat/tree';
 import { deleteSkill as deleteGitHubSkill, githubErrorMessage, listSkills as listGitHubSkills, normalizeSkillsPath, saveSkill as saveGitHubSkill } from '../lib/skills/github';
 import { clearGitHubConfig, clearGitHubToken as clearStoredGitHubToken, defaultGitHubConfig, loadGitHubConfig, loadGitHubToken, saveGitHubConfig, saveGitHubToken } from '../lib/storage/github';
+import { makeDefaultProject, normalizeProjectStructure } from '../lib/projects/structure';
 
 export type ToastTone = 'info' | 'success' | 'error';
 export interface ToastMessage { id: string; message: string; tone: ToastTone }
@@ -133,6 +134,16 @@ async function persistNow(task: () => Promise<void>): Promise<boolean> {
   try { await task(); return true; } catch { markStorageFailed(); return false; }
 }
 
+async function persistProjectStructure(data: NormalizedSnapshot): Promise<void> {
+  await db.transaction('rw', db.projects, db.folders, db.threads, db.workspaces, async () => {
+    await db.projects.bulkPut(data.projects);
+    await db.folders.bulkPut(data.folders);
+    await db.threads.bulkPut(data.threads);
+    await db.workspaces.clear();
+    await db.workspaces.bulkPut(data.workspaces);
+  });
+}
+
 function scheduleThreadSave(threadId: string, delay = 450): void {
   const current = useApp.getState().threads.find((item) => item.id === threadId);
   if (!current || current.temporary) return;
@@ -208,7 +219,7 @@ interface NormalizedSnapshot {
   modelCache: Record<string, ModelInfo[]>;
 }
 
-function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnapshot>>): { data: NormalizedSnapshot; repaired: MessageNode[] } {
+function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnapshot>>): { data: NormalizedSnapshot; repaired: MessageNode[]; structureChanged: boolean } {
   const nodes: Record<string, MessageNode> = {};
   const repaired: MessageNode[] = [];
   for (const node of snapshot.nodes) {
@@ -224,20 +235,17 @@ function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnaps
   const workspaces: Workspace[] = snapshot.workspaces?.length
     ? snapshot.workspaces.map((workspace) => ({ ...workspace, skillSlugs: Array.isArray(workspace.skillSlugs) ? workspace.skillSlugs : [] }))
     : [{ id: DEFAULT_WORKSPACE_ID, name: DEFAULT_WORKSPACE_NAME, instructions: '', defaultModelKey: null, skillSlugs: [], createdAt: now, updatedAt: now }];
-  const workspaceIds = new Set(workspaces.map((workspace) => workspace.id));
-  const fallbackWorkspace = workspaces.find((workspace) => workspace.id === DEFAULT_WORKSPACE_ID) || workspaces[0];
-  const folders = (snapshot.folders || []).filter((folder) => workspaceIds.has(folder.workspaceId));
-  const folderById = new Map(folders.map((folder) => [folder.id, folder]));
-  const projects: Project[] = (snapshot.projects || []).map((project) => ({
-    ...project, instructions: project.instructions || '', defaultModelKey: project.defaultModelKey ?? null,
+  const rawProjects: Project[] = (snapshot.projects || []).map((project) => ({
+    ...project, instructions: project.instructions || '', defaultModelKey: project.defaultModelKey ?? null, skillSlugs: project.skillSlugs || [],
   }));
+  const rawThreads = snapshot.threads.filter((thread) => !thread.temporary).map((thread) => (
+    thread.titleState === 'generating' ? { ...thread, titleState: 'failed' as const } : thread
+  ));
+  const structure = normalizeProjectStructure({ workspaces, projects: rawProjects, folders: snapshot.folders || [], threads: rawThreads, now });
+  const { projects, folders } = structure;
   const projectIds = new Set(projects.map((project) => project.id));
-  const threads = snapshot.threads.filter((thread) => !thread.temporary).map((thread) => {
-    let normalized: Thread = thread.titleState === 'generating' ? { ...thread, titleState: 'failed' } : thread;
-    const workspaceId = normalized.workspaceId && workspaceIds.has(normalized.workspaceId) ? normalized.workspaceId : fallbackWorkspace.id;
-    const folderId = normalized.folderId && folderById.get(normalized.folderId)?.workspaceId === workspaceId ? normalized.folderId : null;
-    const projectId = normalized.projectId && projectIds.has(normalized.projectId) ? normalized.projectId : null;
-    normalized = { ...normalized, workspaceId, folderId, projectId, temporary: undefined };
+  const threads = structure.threads.map((thread) => {
+    let normalized: Thread = { ...thread, temporary: undefined };
     const threadNodes = Object.values(nodes).filter((node) => node.threadId === thread.id);
     if (threadNodes.length === 0) return { ...normalized, activeLeafId: null };
     const leafExists = thread.activeLeafId && nodes[thread.activeLeafId] && nodes[thread.activeLeafId].threadId === thread.id;
@@ -260,8 +268,9 @@ function normalizeSnapshot(snapshot: Awaited<ReturnType<typeof loadDatabaseSnaps
   const modelCache: Record<string, ModelInfo[]> = {};
   for (const cache of snapshot.modelCache) modelCache[cache.connectionId] = cache.models;
   return {
-    data: { threads, nodes, references, prompts: snapshot.prompts, workspaces, folders, projects, artifacts, connections: snapshot.connections, models, modelCache },
+    data: { threads, nodes, references, prompts: snapshot.prompts, workspaces: structure.workspaces, folders, projects, artifacts, connections: snapshot.connections, models, modelCache },
     repaired,
+    structureChanged: structure.changed,
   };
 }
 
@@ -352,7 +361,7 @@ export interface AppState {
   createProject: (initial?: Partial<Project>) => Promise<Project>;
   updateProject: (projectId: string, patch: Partial<Project>) => Promise<void>;
   deleteProject: (projectId: string) => Promise<void>;
-  moveThreadToProject: (threadId: string, projectId: string | null) => Promise<void>;
+  moveThreadToProject: (threadId: string, projectId: string | null, folderId?: string | null) => Promise<void>;
   addProjectReference: (projectId: string, title: string, text: string) => Promise<Reference>;
   saveMessageToProjectSource: (nodeId: string) => Promise<Reference | null>;
   openSettings: (section?: SettingsSection) => void;
@@ -414,7 +423,7 @@ export interface AppState {
   createWorkspace: (initial?: Partial<Workspace>) => Promise<Workspace>;
   updateWorkspace: (workspaceId: string, patch: Partial<Workspace>) => Promise<void>;
   deleteWorkspace: (workspaceId: string) => Promise<void>;
-  createFolder: (workspaceId: string, name: string) => Promise<Folder>;
+  createFolder: (projectId: string, name: string) => Promise<Folder>;
   updateFolder: (folderId: string, patch: Partial<Folder>) => Promise<void>;
   deleteFolder: (folderId: string) => Promise<void>;
   moveThread: (threadId: string, workspaceId: string, folderId: string | null) => Promise<void>;
@@ -503,8 +512,8 @@ export const useApp = create<AppState>((set, get) => ({
           if (normalized.repaired.length) {
             try { await saveNodes(normalized.repaired); } catch { repairFailed = true; }
           }
-          if (!snapshot.workspaces?.length) {
-            try { await dbSaveWorkspace(data.workspaces[0]); } catch { repairFailed = true; }
+          if (normalized.structureChanged) {
+            try { await persistProjectStructure(data); } catch { repairFailed = true; }
           }
           const info = parseHash();
           let activeThreadId: string | null = null;
@@ -533,6 +542,7 @@ export const useApp = create<AppState>((set, get) => ({
             activeProjectId = activeThreadId ? data.threads.find((thread) => thread.id === activeThreadId)?.projectId ?? null : null;
             if (activeThreadId) replaceHash('#/t/' + activeThreadId);
           }
+          if (!activeProjectId) activeProjectId = DEFAULT_PROJECT_ID;
           rememberActiveWorkspace(activeWorkspaceId);
           set({
             ready: true,
@@ -580,19 +590,15 @@ export const useApp = create<AppState>((set, get) => ({
     if (!confirmDiscardTemporary(id)) return;
     const activeWorkspaceId = thread.workspaceId || DEFAULT_WORKSPACE_ID;
     rememberActiveWorkspace(activeWorkspaceId);
-    set({ activeThreadId: id, activeWorkspaceId, activeProjectId: thread.projectId ?? null, view: 'workspace', compareView: null, sidebarOpen: false, paletteOpen: false, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
+    set({ activeThreadId: id, activeWorkspaceId, activeProjectId: thread.projectId || DEFAULT_PROJECT_ID, view: 'workspace', compareView: null, sidebarOpen: false, paletteOpen: false, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
     writeHash('#/t/' + id);
   },
 
   newThread: () => {
     if (!confirmDiscardTemporary(null)) return;
     const activeProjectId = get().activeProjectId;
-    if (activeProjectId && get().projects.some((project) => project.id === activeProjectId)) {
-      void get().createThread({ projectId: activeProjectId });
-      return;
-    }
-    set({ activeThreadId: null, activeProjectId: null, view: 'workspace', compareView: null, sidebarOpen: false, compareMode: { enabled: false, modelKeys: [] }, shareFragment: null, artifactPanelOpen: false, activeArtifactId: null });
-    writeHash('#/');
+    const projectId = activeProjectId && get().projects.some((project) => project.id === activeProjectId) ? activeProjectId : DEFAULT_PROJECT_ID;
+    void get().createThread({ projectId });
   },
 
   newTemporaryThread: async () => {
@@ -611,7 +617,7 @@ export const useApp = create<AppState>((set, get) => ({
     const now = Date.now();
     const project: Project = {
       id: uid('p'), name: initial.name?.trim() || 'New project', accent: initial.accent || undefined,
-      instructions: initial.instructions || '', defaultModelKey: initial.defaultModelKey ?? null, createdAt: now, updatedAt: now,
+      instructions: initial.instructions || '', defaultModelKey: initial.defaultModelKey ?? null, skillSlugs: Array.from(new Set(initial.skillSlugs || [])), createdAt: now, updatedAt: now,
     };
     set((state) => ({
       projects: [...state.projects, project], activeProjectId: project.id, activeThreadId: null, view: 'workspace',
@@ -631,6 +637,7 @@ export const useApp = create<AppState>((set, get) => ({
       accent: patch.accent !== undefined ? patch.accent || undefined : current.accent,
       instructions: patch.instructions ?? current.instructions,
       defaultModelKey: patch.defaultModelKey !== undefined ? patch.defaultModelKey : current.defaultModelKey,
+      skillSlugs: Array.from(new Set(patch.skillSlugs ?? current.skillSlugs ?? [])),
       updatedAt: Date.now(),
     };
     set((state) => ({ projects: state.projects.map((project) => project.id === projectId ? next : project) }));
@@ -640,22 +647,25 @@ export const useApp = create<AppState>((set, get) => ({
   deleteProject: async (projectId) => {
     const state = get();
     const project = state.projects.find((item) => item.id === projectId);
-    if (!project) return;
-    const threads = state.threads.map((thread) => thread.projectId === projectId ? { ...thread, projectId: null, updatedAt: Date.now() } : thread);
+    if (!project || projectId === DEFAULT_PROJECT_ID) return;
+    const threads = state.threads.map((thread) => thread.projectId === projectId ? { ...thread, projectId: DEFAULT_PROJECT_ID, folderId: null, updatedAt: Date.now() } : thread);
+    const folders = state.folders.filter((folder) => folder.projectId !== projectId);
     const references = state.references.filter((reference) => reference.projectId !== projectId);
-    const activeProjectId = state.activeProjectId === projectId ? null : state.activeProjectId;
-    set({ projects: state.projects.filter((item) => item.id !== projectId), threads, references, activeProjectId });
+    const activeProjectId = state.activeProjectId === projectId ? DEFAULT_PROJECT_ID : state.activeProjectId;
+    set({ projects: state.projects.filter((item) => item.id !== projectId), folders, threads, references, activeProjectId });
     await persistNow(() => deleteProjectCascade(projectId));
-    if (state.activeProjectId === projectId && !state.activeThreadId) writeHash('#/');
+    if (state.activeProjectId === projectId && !state.activeThreadId) writeHash('#/p/' + DEFAULT_PROJECT_ID);
   },
 
-  moveThreadToProject: async (threadId, projectId) => {
+  moveThreadToProject: async (threadId, projectId, folderId) => {
     const state = get();
     const thread = state.threads.find((item) => item.id === threadId);
     if (!thread || thread.temporary) return;
-    if (projectId && !state.projects.some((project) => project.id === projectId)) return;
-    const next: Thread = { ...thread, projectId, updatedAt: Date.now() };
-    set({ threads: state.threads.map((item) => item.id === threadId ? next : item), ...(state.activeThreadId === threadId ? { activeProjectId: projectId } : {}) });
+    const targetProjectId = projectId && state.projects.some((project) => project.id === projectId) ? projectId : DEFAULT_PROJECT_ID;
+    const requestedFolderId = folderId === undefined ? thread.folderId : folderId;
+    const folder = requestedFolderId ? state.folders.find((item) => item.id === requestedFolderId && item.projectId === targetProjectId) : null;
+    const next: Thread = { ...thread, projectId: targetProjectId, folderId: folder?.id || null, updatedAt: Date.now() };
+    set({ threads: state.threads.map((item) => item.id === threadId ? next : item), ...(state.activeThreadId === threadId ? { activeProjectId: targetProjectId } : {}) });
     await persistNow(() => saveThread(next));
   },
 
@@ -878,20 +888,19 @@ export const useApp = create<AppState>((set, get) => ({
 
   createThread: async (initial = {}) => {
     const state = get();
-    const workspace = (initial.workspaceId ? state.workspaces.find((item) => item.id === initial.workspaceId) : null)
-      || state.workspaces.find((item) => item.id === state.activeWorkspaceId) || state.workspaces[0] || null;
-    const workspaceId = workspace?.id || initial.workspaceId || DEFAULT_WORKSPACE_ID;
+    const workspaceId = DEFAULT_WORKSPACE_ID;
     const temporary = Boolean(initial.temporary);
     const requestedProjectId = temporary ? null : (initial.projectId !== undefined ? initial.projectId : state.activeProjectId);
-    const project = requestedProjectId ? state.projects.find((item) => item.id === requestedProjectId) || null : null;
-    const projectId = project?.id || null;
+    const project = temporary ? null : (requestedProjectId ? state.projects.find((item) => item.id === requestedProjectId) || null : null)
+      || state.projects.find((item) => item.id === DEFAULT_PROJECT_ID) || null;
+    const projectId = temporary ? null : project?.id || DEFAULT_PROJECT_ID;
     const projectModelKey = project?.defaultModelKey && state.models[project.defaultModelKey] ? project.defaultModelKey : null;
-    const workspaceModelKey = workspace?.defaultModelKey && state.models[workspace.defaultModelKey] ? workspace.defaultModelKey : null;
-    const modelKey = initial.currentModelKey !== undefined ? initial.currentModelKey : (projectModelKey ?? workspaceModelKey ?? state.ui.lastModelKey);
-    const thread = makeThread({ ...initial, workspaceId, folderId: initial.folderId ?? null, projectId, temporary }, modelKey);
+    const modelKey = initial.currentModelKey !== undefined ? initial.currentModelKey : (projectModelKey ?? state.ui.lastModelKey);
+    const folder = !temporary && initial.folderId ? state.folders.find((item) => item.id === initial.folderId && item.projectId === projectId) : null;
+    const thread = makeThread({ ...initial, workspaceId, folderId: folder?.id || null, projectId, temporary }, modelKey);
     rememberActiveWorkspace(workspaceId);
     set((state) => ({
-      threads: [thread, ...state.threads], activeThreadId: thread.id, activeWorkspaceId: workspaceId, activeProjectId: temporary ? null : projectId, view: 'workspace',
+      threads: [thread, ...state.threads], activeThreadId: thread.id, activeWorkspaceId: workspaceId, activeProjectId: temporary ? (state.activeProjectId || DEFAULT_PROJECT_ID) : projectId, view: 'workspace',
       compareView: null, sidebarOpen: false, artifactPanelOpen: false, activeArtifactId: null, shareFragment: null,
     }));
     if (!thread.temporary) await persistNow(() => saveThread(thread));
@@ -1336,12 +1345,12 @@ export const useApp = create<AppState>((set, get) => ({
     if (activeThreadMoved) writeHash(nextActiveThread ? '#/t/' + nextActiveThread : '#/');
   },
 
-  createFolder: async (workspaceId, name) => {
+  createFolder: async (projectId, name) => {
     const clean = name.trim();
     if (!clean) throw new Error('Folder name is required.');
-    if (!get().workspaces.some((workspace) => workspace.id === workspaceId)) throw new Error('Workspace not found.');
+    if (!get().projects.some((project) => project.id === projectId)) throw new Error('Project not found.');
     const now = Date.now();
-    const folder: Folder = { id: uid('f'), workspaceId, name: clean, createdAt: now, updatedAt: now };
+    const folder: Folder = { id: uid('f'), workspaceId: DEFAULT_WORKSPACE_ID, projectId, name: clean, createdAt: now, updatedAt: now };
     set((state) => ({ folders: [...state.folders, folder] }));
     await persistNow(() => dbSaveFolder(folder));
     return folder;
@@ -1377,14 +1386,10 @@ export const useApp = create<AppState>((set, get) => ({
   moveThread: async (threadId, workspaceId, folderId) => {
     const state = get();
     const thread = state.threads.find((item) => item.id === threadId);
-    if (!thread || thread.temporary || !state.workspaces.some((workspace) => workspace.id === workspaceId)) return;
-    const folder = folderId ? state.folders.find((item) => item.id === folderId && item.workspaceId === workspaceId) : null;
-    const next: Thread = { ...thread, workspaceId, folderId: folder?.id || null, updatedAt: Date.now() };
+    if (!thread || thread.temporary) return;
+    const folder = folderId ? state.folders.find((item) => item.id === folderId) : null;
+    const next: Thread = { ...thread, workspaceId: DEFAULT_WORKSPACE_ID, projectId: folder?.projectId || thread.projectId || DEFAULT_PROJECT_ID, folderId: folder?.id || null, updatedAt: Date.now() };
     set({ threads: state.threads.map((item) => item.id === threadId ? next : item) });
-    if (state.activeThreadId === threadId && state.activeWorkspaceId !== workspaceId) {
-      rememberActiveWorkspace(workspaceId);
-      set({ activeWorkspaceId: workspaceId });
-    }
     await persistNow(() => saveThread(next));
   },
 
@@ -1597,7 +1602,7 @@ export const useApp = create<AppState>((set, get) => ({
       const githubToken = await loadGitHubToken(githubConfig);
       const normalized = normalizeSnapshot(snapshot);
       const data = normalized.data;
-      if (!snapshot.workspaces?.length) { try { await dbSaveWorkspace(data.workspaces[0]); } catch { /* the default workspace is recreated next time */ } }
+      if (normalized.structureChanged) { try { await persistProjectStructure(data); } catch { /* the migration is retried on the next boot */ } }
       const stored = storedActiveWorkspaceId();
       const activeWorkspaceId = stored && data.workspaces.some((workspace) => workspace.id === stored) ? stored : data.workspaces[0]?.id || DEFAULT_WORKSPACE_ID;
       const candidate = nextThreadForWorkspace(data.threads, activeWorkspaceId);
@@ -1605,7 +1610,7 @@ export const useApp = create<AppState>((set, get) => ({
       set({
         ...data, secrets, githubConfig, githubToken, skills: [], skillsLoaded: false, skillsLoading: false, skillsError: null,
         storageMode: 'idb', storageWarning: null, ready: true,
-        activeThreadId: candidate?.id || null, activeWorkspaceId, activeProjectId: candidate?.projectId ?? null, view: 'workspace', compareView: null,
+        activeThreadId: candidate?.id || null, activeWorkspaceId, activeProjectId: candidate?.projectId || DEFAULT_PROJECT_ID, view: 'workspace', compareView: null,
         artifactVersions: {}, artifactVersionsLoading: {}, artifactPanelOpen: false, activeArtifactId: null,
         pendingArtifactRevision: null, shareDialogThreadId: null, shareFragment: null,
         workspaceEditor: { open: false, workspaceId: null },
@@ -1622,11 +1627,12 @@ export const useApp = create<AppState>((set, get) => ({
     const ui = defaultUiSettings();
     const now = Date.now();
     const defaultWorkspace: Workspace = { id: DEFAULT_WORKSPACE_ID, name: DEFAULT_WORKSPACE_NAME, instructions: '', defaultModelKey: null, skillSlugs: [], createdAt: now, updatedAt: now };
+    const defaultProject = makeDefaultProject(now);
     set({
       threads: [], nodes: {}, references: [], prompts: [], workspaces: [defaultWorkspace], folders: [],
-      projects: [], artifacts: [], artifactVersions: {}, artifactVersionsLoading: {},
+      projects: [defaultProject], artifacts: [], artifactVersions: {}, artifactVersionsLoading: {},
       connections: [], models: {}, modelCache: {},
-      modelLoading: {}, modelErrors: {}, secrets: {}, ui, activeThreadId: null, activeWorkspaceId: DEFAULT_WORKSPACE_ID, activeProjectId: null, view: 'workspace',
+      modelLoading: {}, modelErrors: {}, secrets: {}, ui, activeThreadId: null, activeWorkspaceId: DEFAULT_WORKSPACE_ID, activeProjectId: DEFAULT_PROJECT_ID, view: 'workspace',
       artifactPanelOpen: false, activeArtifactId: null, pendingArtifactRevision: null, shareDialogThreadId: null, shareFragment: null,
       githubConfig: defaultGitHubConfig(), githubToken: '', skills: [], skillsLoaded: false, skillsLoading: false, skillsError: null,
       compareMode: { enabled: false, modelKeys: [] }, compareView: null, inspectorOpen: true,
@@ -1647,6 +1653,7 @@ export const useApp = create<AppState>((set, get) => ({
     clearGitHubConfig();
     await clearStoredGitHubToken();
     try { await dbSaveWorkspace(defaultWorkspace); } catch { /* the normalizer recreates it on next boot */ }
+    try { await dbSaveProject(defaultProject); } catch { /* the normalizer recreates it on next boot */ }
     rememberActiveWorkspace(DEFAULT_WORKSPACE_ID);
     clearAttachmentCache();
     try { localStorage.removeItem(UI_KEY); } catch { /* ignore */ }

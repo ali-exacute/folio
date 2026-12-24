@@ -1,5 +1,5 @@
 import { Command } from 'cmdk';
-import { BookOpen, Clock, Database, FolderKanban, Keyboard, Layers, MessageSquarePlus, Moon, PanelRight, Search, Settings2, Sparkles, Sun } from 'lucide-react';
+import { BookOpen, Clock, Database, FolderKanban, Keyboard, MessageSquarePlus, Moon, PanelRight, Search, Settings2, Sparkles, Sun } from 'lucide-react';
 import { Modal } from '../../components/Modal';
 import { useApp } from '../../store/app';
 import { copyText } from '../../lib/ui/clipboard';
@@ -12,24 +12,21 @@ export function CommandPalette() {
   const nodes = useApp((state) => state.nodes);
   const references = useApp((state) => state.references);
   const activeThreadId = useApp((state) => state.activeThreadId);
-  const activeWorkspaceId = useApp((state) => state.activeWorkspaceId);
-  const workspaces = useApp((state) => state.workspaces);
   const newThread = useApp((state) => state.newThread);
   const newTemporaryThread = useApp((state) => state.newTemporaryThread);
   const projects = useApp((state) => state.projects);
+  const activeProjectId = useApp((state) => state.activeProjectId);
   const openProject = useApp((state) => state.openProject);
   const createProject = useApp((state) => state.createProject);
   const openThread = useApp((state) => state.openThread);
   const openSettings = useApp((state) => state.openSettings);
   const openModelPicker = useApp((state) => state.openModelPicker);
-  const openWorkspaceEditor = useApp((state) => state.openWorkspaceEditor);
   const setShortcutsOpen = useApp((state) => state.setShortcutsOpen);
   const setInspectorOpen = useApp((state) => state.setInspectorOpen);
   const updateUi = useApp((state) => state.updateUi);
   const pushToast = useApp((state) => state.pushToast);
 
   const activeThread = activeThreadId ? threads.find((thread) => thread.id === activeThreadId) : null;
-  const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId) || workspaces[0] || null;
   const sortedThreads = [...threads].filter((thread) => !thread.archived && !thread.temporary).sort((a, b) => b.updatedAt - a.updatedAt);
 
   const close = () => setOpen(false);
@@ -54,8 +51,7 @@ export function CommandPalette() {
             <Command.Item value="new thread start chat" onSelect={run(newThread)}><MessageSquarePlus size={16} /><span>New thread</span><kbd>Ctrl Shift O</kbd></Command.Item>
             <Command.Item value="new temporary chat memory only" onSelect={run(newTemporaryThread)}><Clock size={16} /><span>New temporary chat</span></Command.Item>
             <Command.Item value="new project instructions sources" onSelect={run(async () => { await createProject({ name: 'New project' }); })}><FolderKanban size={16} /><span>New project</span></Command.Item>
-            <Command.Item value="new workspace project folder" onSelect={run(() => openWorkspaceEditor(null))}><Layers size={16} /><span>New workspace</span></Command.Item>
-            {activeWorkspace ? <Command.Item value="workspace settings project instructions" onSelect={run(() => openWorkspaceEditor(activeWorkspace.id))}><Layers size={16} /><span>Workspace settings</span></Command.Item> : null}
+            {activeProjectId ? <Command.Item value="project settings instructions sources folders" onSelect={run(() => openProject(activeProjectId))}><FolderKanban size={16} /><span>Project settings</span></Command.Item> : null}
             <Command.Item value="choose model picker" onSelect={run(openModelPicker)}><Settings2 size={16} /><span>Choose a model</span></Command.Item>
             <Command.Item value="connections add endpoint api key" onSelect={run(() => openSettings('connections'))}><Settings2 size={16} /><span>Connections</span></Command.Item>
             <Command.Item value="prompt library saved prompts" onSelect={run(() => openSettings('prompts'))}><BookOpen size={16} /><span>Prompt library</span></Command.Item>

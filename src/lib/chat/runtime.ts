@@ -156,9 +156,9 @@ export async function sendMessage(threadId: string | null, text: string, attachm
   const path = getPath(state.nodes, parentId);
   const settings = { ...(thread?.generation ?? defaultGeneration()), ...(options.generation || {}) };
   let activeSkills: LoadedSkill[] = [];
-  if (workspace?.skillSlugs?.length || thread?.skillSlugs?.length) {
+  if (workspace?.skillSlugs?.length || project?.skillSlugs?.length || thread?.skillSlugs?.length) {
     if (!state.skillsLoaded) { await state.loadSkills(); state = useApp.getState(); }
-    const resolved = resolveThreadSkills(thread ?? null, state.skills, workspace);
+    const resolved = resolveThreadSkills(thread ?? null, state.skills, workspace, project);
     if (resolved.missing.length) {
       state.pushToast('A skill used here is not available: ' + resolved.missing.join(', ') + '. Refresh Skills or remove it.', 'error');
       return false;
@@ -244,9 +244,9 @@ export async function sendCompare(threadId: string | null, text: string, attachm
   const settings = { ...(thread?.generation ?? defaultGeneration()), ...(generation || {}) };
   const workspace = workspaceForThread(thread, state.workspaces, state.activeWorkspaceId);
   let activeSkills: LoadedSkill[] = [];
-  if (workspace?.skillSlugs?.length || thread?.skillSlugs?.length) {
+  if (workspace?.skillSlugs?.length || project?.skillSlugs?.length || thread?.skillSlugs?.length) {
     if (!state.skillsLoaded) { await state.loadSkills(); state = useApp.getState(); }
-    const resolved = resolveThreadSkills(thread ?? null, state.skills, workspace);
+    const resolved = resolveThreadSkills(thread ?? null, state.skills, workspace, project);
     if (resolved.missing.length) {
       state.pushToast('A skill used here is not available: ' + resolved.missing.join(', ') + '. Refresh Skills or remove it.', 'error');
       return false;
@@ -319,12 +319,14 @@ async function runAssistant(nodeId: string): Promise<void> {
   }
   let runtimeState = initial;
   const initialWorkspace = workspaceForThread(thread, initial.workspaces, initial.activeWorkspaceId);
-  if ((thread.skillSlugs?.length || initialWorkspace?.skillSlugs?.length) && !initial.skillsLoaded) {
+  let project = projectForThread(thread, initial.projects);
+  if ((thread.skillSlugs?.length || initialWorkspace?.skillSlugs?.length || project?.skillSlugs?.length) && !initial.skillsLoaded) {
     await useApp.getState().loadSkills();
     runtimeState = useApp.getState();
   }
   const workspace = workspaceForThread(thread, runtimeState.workspaces, runtimeState.activeWorkspaceId);
-  const resolvedSkills = resolveThreadSkills(thread, runtimeState.skills, workspace);
+  project = projectForThread(thread, runtimeState.projects);
+  const resolvedSkills = resolveThreadSkills(thread, runtimeState.skills, workspace, project);
   if (resolvedSkills.missing.length) {
     failNode(nodeId, 'A skill used here is not available: ' + resolvedSkills.missing.join(', ') + '. Refresh Skills or remove it, then retry.');
     return;
@@ -368,7 +370,6 @@ async function runAssistant(nodeId: string): Promise<void> {
       useApp.getState().patchNode(nodeId, { webSearch });
       await useApp.getState().saveNodeNow(nodeId);
     }
-    const project = projectForThread(thread, runtimeState.projects);
     const settings = node.settingsSnapshot || thread.generation;
     const baseContext = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
     let context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project, web: webSearch });
@@ -517,12 +518,14 @@ export async function previewRequest(threadId: string, modelKey?: string | null)
   const thread = state.threads.find((item) => item.id === threadId);
   if (!thread) return null;
   let workspace = workspaceForThread(thread, state.workspaces, state.activeWorkspaceId);
-  if ((thread.skillSlugs?.length || workspace?.skillSlugs?.length) && !state.skillsLoaded) {
+  let project = projectForThread(thread, state.projects);
+  if ((thread.skillSlugs?.length || workspace?.skillSlugs?.length || project?.skillSlugs?.length) && !state.skillsLoaded) {
     await state.loadSkills();
     state = useApp.getState();
     workspace = workspaceForThread(thread, state.workspaces, state.activeWorkspaceId);
+    project = projectForThread(thread, state.projects);
   }
-  const resolvedSkills = resolveThreadSkills(thread, state.skills, workspace);
+  const resolvedSkills = resolveThreadSkills(thread, state.skills, workspace, project);
   if (resolvedSkills.missing.length) throw new Error('A skill used here is not available: ' + resolvedSkills.missing.join(', ') + '.');
   const key = modelKey || thread.currentModelKey || state.ui.lastModelKey;
   if (!key) return null;
@@ -532,7 +535,6 @@ export async function previewRequest(threadId: string, modelKey?: string | null)
   if (!connection) return null;
   const path = getPath(state.nodes, thread.activeLeafId);
   const messages = await buildProviderMessages(path);
-  const project = projectForThread(thread, state.projects);
   const context = composeThreadContext({ thread, references: state.references, skills: resolvedSkills.skills, workspace, project });
   const secret = state.secrets[connection.id] || { apiKey: '', headers: {} };
   const input: ChatInput = {

@@ -7,6 +7,7 @@ export function Topbar() {
   const activeThread = useApp((state) => state.activeThreadId ? state.threads.find((thread) => thread.id === state.activeThreadId) || null : null);
   const activeProjectId = useApp((state) => state.activeProjectId);
   const projects = useApp((state) => state.projects);
+  const folders = useApp((state) => state.folders);
   const artifacts = useApp((state) => state.artifacts);
   const models = useApp((state) => state.models);
   const connections = useApp((state) => state.connections);
@@ -22,7 +23,8 @@ export function Topbar() {
   const closeArtifactPanel = useApp((state) => state.closeArtifactPanel);
   const newThread = useApp((state) => state.newThread);
   const threadArtifacts = useMemo(() => activeThread ? artifacts.filter((artifact) => artifact.threadId === activeThread.id) : [], [artifacts, activeThread]);
-  const project = activeProjectId ? projects.find((item) => item.id === activeProjectId) : null;
+  const project = (activeThread?.projectId || activeProjectId) ? projects.find((item) => item.id === (activeThread?.projectId || activeProjectId)) : null;
+  const folder = activeThread?.folderId ? folders.find((item) => item.id === activeThread.folderId) : null;
   const modelKey = activeThread?.currentModelKey || lastModelKey;
   const model = modelKey ? models[modelKey] : undefined;
   const connection = model ? connections.find((item) => item.id === model.connectionId) : undefined;
@@ -35,7 +37,7 @@ export function Topbar() {
       <header className="topbar">
         <button type="button" className="icon-btn mobile-only" onClick={() => setSidebarOpen(true)} aria-label="Open threads"><Menu size={19} /></button>
         <div className="topbar-title">
-          {project && activeThread ? <span className="topbar-project">{project.name}</span> : null}
+          {project && activeThread ? <span className="topbar-project">{project.name}{folder ? ' / ' + folder.name : ''}</span> : null}
           <span className="topbar-thread-title">{activeThread ? activeThread.title : project ? project.name : 'New thread'}</span>
           {activeThread?.temporary ? <span className="temporary-pill">Temporary</span> : null}
           {activeThread?.archived ? <span className="topbar-archived">Archived</span> : null}

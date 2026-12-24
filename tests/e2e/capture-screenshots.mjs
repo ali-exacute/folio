@@ -27,6 +27,7 @@ async function connect(page) {
   await dialog.getByRole('button', { name: 'Save connection' }).click();
   await page.getByRole('dialog', { name: 'Choose a model' }).waitFor({ timeout: 15000 });
   await page.locator('.model-row').filter({ hasText: 'mock-reasoner' }).first().click();
+  await page.locator('.project-home').getByRole('button', { name: 'New thread', exact: true }).click();
   await page.locator('textarea[aria-label="Message"]').waitFor();
   await clearToasts(page);
 }
@@ -114,6 +115,9 @@ try {
   await home.getByLabel('Project name').blur();
   await home.getByLabel('Project instructions').fill('Keep answers concise. Use British spelling. Cite the supplied brief.');
   await home.getByLabel('Project instructions').blur();
+  await home.getByRole('button', { name: 'New folder' }).click();
+  await page.getByRole('dialog', { name: 'New folder' }).getByLabel('Folder name').fill('Drafts');
+  await page.getByRole('dialog', { name: 'New folder' }).getByRole('button', { name: 'Create folder' }).click();
   await home.getByRole('button', { name: 'Add source' }).click();
   await home.getByLabel('Source title').fill('Product brief');
   await home.getByLabel('Source text').fill('Launch is Tuesday. The primary audience is small design teams. Avoid jargon.');

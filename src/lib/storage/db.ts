@@ -1,5 +1,5 @@
 import Dexie, { type Table } from 'dexie';
-import { DB_NAME, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME } from '../constants';
+import { DB_NAME, DEFAULT_PROJECT_ID, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME } from '../constants';
 import type {
   Artifact, ArtifactVersion, Attachment, Connection, Folder, MessageNode, ModelCache, ModelProfile, Project, Prompt, Reference, SecretRecord, Thread, Workspace,
 } from '../../types';
@@ -77,6 +77,23 @@ export class FolioDB extends Dexie {
       artifacts: 'id, threadId, updatedAt',
       artifactVersions: 'id, artifactId, createdAt',
     });
+    this.version(4).stores({
+      threads: 'id, updatedAt, pinned, archived, workspaceId, folderId, projectId',
+      nodes: 'id, threadId, parentId, createdAt',
+      attachments: 'id, createdAt',
+      references: 'id, threadId, projectId',
+      prompts: 'id, updatedAt',
+      connections: 'id',
+      models: 'key, connectionId',
+      modelCache: 'connectionId',
+      secrets: 'id',
+      kv: 'key',
+      workspaces: 'id, updatedAt',
+      folders: 'id, workspaceId, projectId, updatedAt',
+      projects: 'id, updatedAt',
+      artifacts: 'id, threadId, updatedAt',
+      artifactVersions: 'id, artifactId, createdAt',
+    });
   }
 }
 
@@ -147,8 +164,9 @@ export async function saveProject(project: Project): Promise<void> {
 }
 
 export async function deleteProjectCascade(projectId: string): Promise<void> {
-  await db.transaction('rw', db.projects, db.threads, db.references, async () => {
-    await db.threads.where('projectId').equals(projectId).modify((thread: Thread) => { thread.projectId = null; });
+  await db.transaction('rw', db.projects, db.folders, db.threads, db.references, async () => {
+    await db.threads.where('projectId').equals(projectId).modify((thread: Thread) => { thread.projectId = DEFAULT_PROJECT_ID; thread.folderId = null; });
+    await db.folders.where('projectId').equals(projectId).delete();
     await db.references.where('projectId').equals(projectId).delete();
     await db.projects.delete(projectId);
   });

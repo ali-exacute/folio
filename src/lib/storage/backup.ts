@@ -9,6 +9,7 @@ import { clearSessionSecrets, setSessionSecret } from './secrets';
 import { dataUrlToBlob } from '../clipboard/paste';
 import { readFileAsDataUrl } from '../images/process';
 import { isSensitiveQueryKey, stripSensitiveQueryParams } from '../providers/url';
+import { normalizeProjectStructure } from '../projects/structure';
 
 export interface BackupAttachment {
   id: string; kind: 'image' | 'text'; name: string; mime: string; size: number;
@@ -62,6 +63,7 @@ const workspaceSchema = z.object({
 const folderSchema = z.object({ id: z.string(), workspaceId: z.string(), name: z.string(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
 const projectSchema = z.object({
   id: z.string(), name: z.string(), accent: z.string().optional(), instructions: z.string(), defaultModelKey: z.string().nullable(), createdAt: z.number(), updatedAt: z.number(),
+  skillSlugs: z.array(z.string()).optional(),
 }).passthrough();
 const artifactSchema = z.object({
   id: z.string(), threadId: z.string(), sourceNodeId: z.string().optional(), kind: z.enum(['html', 'svg', 'markdown', 'code']),
@@ -95,12 +97,13 @@ export const backupSchema = z.object({
 }).passthrough();
 
 function normalizeBackupPayload(input: BackupPayload): BackupPayload {
-  const projects = input.projects || [];
+  const structure = normalizeProjectStructure({
+    workspaces: input.workspaces || [], projects: input.projects || [], folders: input.folders || [],
+    threads: input.threads.map((thread) => ({ ...thread, temporary: undefined })),
+  });
+  const projects = structure.projects;
   const projectIds = new Set(projects.map((project) => project.id));
-  const threads = input.threads.map((thread) => ({
-    ...thread, temporary: undefined,
-    projectId: thread.projectId && projectIds.has(thread.projectId) ? thread.projectId : null,
-  }));
+  const threads = structure.threads;
   const threadIds = new Set(threads.map((thread) => thread.id));
   const nodeById = new Map(input.nodes.map((node) => [node.id, node]));
   const nodes = input.nodes.filter((node) => threadIds.has(node.threadId) && (!node.parentId || nodeById.get(node.parentId)?.threadId === node.threadId));
@@ -114,7 +117,7 @@ function normalizeBackupPayload(input: BackupPayload): BackupPayload {
   const artifactVersions = (input.artifactVersions || []).filter((version) => artifactIds.has(version.artifactId));
   return {
     ...input, projects, threads, nodes, references, artifacts, artifactVersions,
-    workspaces: input.workspaces, folders: input.folders,
+    workspaces: structure.workspaces, folders: structure.folders,
   };
 }
 

@@ -16,7 +16,6 @@ const ShareDialog = lazy(() => import('./features/share/ShareDialog').then((modu
 const ShareView = lazy(() => import('./features/share/ShareView').then((module) => ({ default: module.ShareView })));
 const ModelPickerDialog = lazy(() => import('./features/connections/ModelPickerDialog').then((module) => ({ default: module.ModelPickerDialog })));
 const ConnectionDialog = lazy(() => import('./features/connections/ConnectionDialog').then((module) => ({ default: module.ConnectionDialog })));
-const WorkspaceDialog = lazy(() => import('./features/workspaces/WorkspaceDialog').then((module) => ({ default: module.WorkspaceDialog })));
 const ShortcutsDialog = lazy(() => import('./features/shortcuts/ShortcutsDialog').then((module) => ({ default: module.ShortcutsDialog })));
 
 function StorageBanner() {
@@ -104,7 +103,6 @@ export default function App() {
       <StorageBanner />
       <Suspense fallback={null}><ModelPickerDialog /></Suspense>
       <Suspense fallback={null}><ConnectionDialog /></Suspense>
-      <Suspense fallback={null}><WorkspaceDialog /></Suspense>
       {paletteOpen ? <Suspense fallback={null}><CommandPalette /></Suspense> : null}
       {shareDialogThreadId ? <Suspense fallback={null}><ShareDialog /></Suspense> : null}
       <Suspense fallback={null}><ShortcutsDialog /></Suspense>

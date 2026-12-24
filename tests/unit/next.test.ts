@@ -50,12 +50,14 @@ describe('backup v1 migration and v2 extensions', () => {
     const parsed = parseBackup(JSON.stringify({ ...base, version: 1 }));
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.payload.projects).toEqual([]);
+    expect(parsed.payload.projects).toHaveLength(1);
+    expect(parsed.payload.projects[0]).toMatchObject({ id: 'project_default', name: 'General' });
+    expect(parsed.payload.threads[0].projectId).toBe('project_default');
     expect(parsed.payload.artifacts).toEqual([]);
     expect(parsed.payload.artifactVersions).toEqual([]);
     expect(parsed.payload.references[0].threadId).toBe('t1');
   });
-  it('keeps v2 projects and artifacts valid and unfiles threads with missing projects', () => {
+  it('keeps v2 projects and artifacts valid and moves threads with missing projects to General', () => {
     const raw = {
       ...base, version: 2,
       threads: [{ ...thread({ activeLeafId: 'n1' }), projectId: 'missing' }],
@@ -67,7 +69,8 @@ describe('backup v1 migration and v2 extensions', () => {
     const parsed = parseBackup(JSON.stringify(raw));
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.payload.threads[0].projectId).toBeNull();
+    expect(parsed.payload.threads[0].projectId).toBe('project_default');
+    expect(parsed.payload.projects.map((project) => project.id)).toEqual(['project_default', 'p1']);
     expect(parsed.payload.references[0]).toMatchObject({ threadId: 't1', projectId: undefined });
     expect(parsed.payload.artifacts).toHaveLength(1);
     expect(parsed.payload.artifactVersions).toHaveLength(1);

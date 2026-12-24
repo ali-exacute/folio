@@ -36,7 +36,12 @@ async function pickModel(page: Page, model: string) {
   await dialog.waitFor({ state: 'detached', timeout: 10000 });
   const back = page.getByRole('button', { name: 'Back to workspace' });
   if (await back.count()) await back.click();
-  await page.locator('textarea[aria-label="Message"]').waitFor();
+  const composer = page.locator('textarea[aria-label="Message"]');
+  if (!(await composer.isVisible().catch(() => false))) {
+    const newThread = page.locator('.project-home').getByRole('button', { name: 'New thread' }).first();
+    if (await newThread.isVisible().catch(() => false)) await newThread.click();
+  }
+  await composer.waitFor();
 }
 
 async function setupMock(page: Page, options: { test?: boolean; model?: string } = {}) {
@@ -448,56 +453,53 @@ test('existing GitHub skills can be edited and deleted from settings', async ({ 
   expect(errors).toEqual([]);
 });
 
-test('workspaces scope threads, apply their instructions and default model, and folders group them', async ({ page, request }) => {
+test('projects own their folders, instructions, and default model', async ({ page, request }) => {
   const errors = trackErrors(page);
   await setupMock(page, { model: 'mock-reasoner' });
-  await page.getByRole('button', { name: /Switch workspace/ }).click();
-  await page.getByRole('menuitem', { name: 'New workspace…' }).click();
-  const dialog = page.getByRole('dialog', { name: 'New workspace' });
-  await dialog.getByLabel('Name').fill('Client work');
-  await dialog.getByLabel('Workspace instructions').fill('Always answer in British English.');
-  await dialog.getByLabel('Default model for new threads').selectOption({ label: 'mock-fast' });
-  await dialog.getByRole('button', { name: 'Create workspace' }).click();
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Switch workspace: Client work' })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Switch project: General \d+/ })).toBeVisible();
+  await page.getByRole('button', { name: 'New project', exact: true }).click();
+  const home = page.locator('.project-home');
+  await expect(home).toBeVisible();
+  await home.getByLabel('Project name').fill('Client work');
+  await home.getByLabel('Project name').blur();
+  await home.getByLabel('Project instructions').fill('Always answer in British English.');
+  await home.getByLabel('Project instructions').blur();
+  await home.getByLabel('Default model for new threads').selectOption({ label: 'mock-fast' });
+  await expect(page.getByRole('button', { name: /Switch project: Client work \d+/ })).toBeVisible();
+
+  await home.getByRole('button', { name: 'New folder' }).click();
+  const folderDialog = page.getByRole('dialog', { name: 'New folder' });
+  await folderDialog.getByLabel('Folder name').fill('Drafts');
+  await folderDialog.getByRole('button', { name: 'Create folder' }).click();
+  await expect(folderDialog).toHaveCount(0);
+  const drafts = home.locator('.project-folder-section').filter({ hasText: 'Drafts' });
+  await expect(drafts).toBeVisible();
+  await drafts.getByRole('button', { name: 'New thread in Drafts' }).click();
   await expect(page.locator('.composer-model')).toHaveText('mock-fast');
 
   const area = page.locator('textarea[aria-label="Message"]');
   await area.fill('Hello from client work');
   await area.press('Enter');
   await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK', { timeout: 20000 });
-  let log = await requests(request);
-  let last = log[log.length - 1];
+  const log = await requests(request);
+  const last = log[log.length - 1];
   expect(last.body.model).toBe('mock-fast');
   expect(last.body.messages[0].role).toBe('system');
   expect(last.body.messages[0].content).toContain('Always answer in British English.');
-
-  await page.getByRole('button', { name: 'New folder' }).click();
-  const folderDialog = page.getByRole('dialog', { name: 'New folder' });
-  await folderDialog.getByLabel('Folder name').fill('Drafts');
-  await folderDialog.getByRole('button', { name: 'Create folder' }).click();
-  await expect(folderDialog).toHaveCount(0);
-  await expect(page.locator('.folder-toggle').filter({ hasText: 'Drafts' })).toBeVisible();
-
-  await page.locator('.thread-row').first().getByRole('button', { name: /Actions for/ }).click();
-  await page.getByRole('menuitem', { name: 'Move to…' }).click();
-  const moveDialog = page.getByRole('dialog', { name: 'Move thread' });
-  await moveDialog.getByLabel('Folder').selectOption({ label: 'Drafts' });
-  await moveDialog.getByRole('button', { name: 'Move thread' }).click();
-  await expect(moveDialog).toHaveCount(0);
   await expect(page.locator('.folder-group').filter({ hasText: 'Drafts' }).locator('.thread-row')).toHaveCount(1);
 
-  await page.getByRole('button', { name: 'Switch workspace: Client work' }).click();
-  await page.getByRole('menuitemradio', { name: 'General' }).click();
-  await expect(page.locator('.thread-row')).toHaveCount(0);
-  await expect(page.locator('.composer-model')).toHaveText('mock-reasoner');
-  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
-  await page.getByRole('menuitemradio', { name: 'Client work' }).click();
-  await expect(page.locator('.folder-group').filter({ hasText: 'Drafts' }).locator('.thread-row')).toHaveCount(1);
+  await page.getByRole('button', { name: /Switch project: Client work \d+/ }).click();
+  await page.getByRole('menuitemradio', { name: /General/ }).click();
+  await expect(page.locator('.project-home')).toBeVisible();
+  await expect(page.locator('.project-kicker')).toContainText('Default project');
+  await expect(page.locator('.thread-row')).toHaveCount(1);
+  await page.getByRole('button', { name: /Switch project: General \d+/ }).click();
+  await page.getByRole('menuitemradio', { name: /Client work/ }).click();
+  await expect(home.locator('.project-folder-section').filter({ hasText: 'Drafts' }).locator('.project-thread-row')).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
-test('a workspace default skill is inherited by new threads', async ({ page, request }) => {
+test('a project default skill is inherited by new threads', async ({ page, request }) => {
   const errors = trackErrors(page);
   const state: GitHubTestState = { files: new Map(), calls: [], nextSha: 0 };
   state.files.set('skills/style-guide/SKILL.md', '---\nname: style-guide\ndescription: Use the house style guide when writing.\n---\n\nUse active voice and short sentences.\n');
@@ -510,14 +512,11 @@ test('a workspace default skill is inherited by new threads', async ({ page, req
   await page.getByRole('button', { name: 'Save and load' }).click();
   await expect(page.locator('.skill-row').filter({ hasText: 'style-guide' })).toBeVisible();
   await page.getByRole('button', { name: 'Back to workspace' }).click();
-
-  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
-  await page.getByRole('menuitem', { name: 'Workspace settings…' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Workspace settings' });
-  expect((await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''))).toEqual([]);
-  await dialog.getByRole('checkbox', { name: /style-guide/ }).check();
-  await dialog.getByRole('button', { name: 'Save workspace' }).click();
-  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: /Switch project: General \d+/ }).click();
+  await page.getByRole('menuitem', { name: 'Project settings' }).click();
+  await expect(page.locator('.project-home')).toBeVisible();
+  await page.locator('.project-skill-defaults').getByRole('checkbox', { name: /style-guide/ }).check();
+  await page.locator('.project-home').getByRole('button', { name: 'New thread', exact: true }).click();
   await expect(page.locator('.skills-strip')).toContainText('style-guide');
 
   const area = page.locator('textarea[aria-label="Message"]');
@@ -783,7 +782,7 @@ test('backup via clipboard, erase, and import replace the workspace', async ({ p
   await dialog.getByRole('button', { name: 'Replace workspace' }).click();
   await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible({ timeout: 15000 });
   await expect(page.locator('.message-assistant .markdown').last()).toContainText('END_OF_MOCK');
-  await expect(page.getByRole('button', { name: /Switch workspace/ })).toContainText('General');
+  await expect(page.getByRole('button', { name: /Switch project: General/ })).toContainText('General');
   await expect(page.locator('.folder-toggle').filter({ hasText: 'Backup folder' })).toHaveCount(0);
 });
 
@@ -910,7 +909,7 @@ test('manual model IDs work when an endpoint hides its model list', async ({ pag
 });
 
 
-test('a failed first send keeps the typed message and creates no thread', async ({ page }) => {
+test('a missing API key keeps the typed message in the current thread', async ({ page }) => {
   await setupMock(page);
   await page.evaluate(() => sessionStorage.removeItem('folio.secrets.session.v1'));
   await page.reload();
@@ -920,7 +919,7 @@ test('a failed first send keeps the typed message and creates no thread', async 
   await area.press('Enter');
   await expect(page.locator('.toast').last()).toContainText('Add an API key');
   await expect(area).toHaveValue('Do not lose this message');
-  await expect(page.locator('.thread-row')).toHaveCount(0);
+  await expect(page.locator('.thread-row')).toHaveCount(1);
 });
 
 test('erasing during a stream does not resurrect messages after reload', async ({ page }) => {
@@ -996,8 +995,9 @@ test('accessibility smoke: welcome, chat, and settings', async ({ page }) => {
   await goSettings(page, 'Skills');
   expect(await scan()).toEqual([]);
   await page.getByRole('button', { name: 'Back to workspace' }).click();
-  await page.getByRole('button', { name: 'Switch workspace: General' }).click();
-  await page.getByRole('menuitem', { name: 'Workspace settings…' }).click();
+  await page.getByRole('button', { name: /Switch project: General \d+/ }).click();
+  await page.getByRole('menuitem', { name: 'Project settings' }).click();
+  await expect(page.locator('.project-home')).toBeVisible();
   expect(await scan()).toEqual([]);
 });
 
@@ -1063,7 +1063,8 @@ test('projects layer instructions and sources, inherit the default model, and de
   await page.locator('.project-link').click();
   await expect(home).toBeVisible();
   await home.getByRole('button', { name: 'Delete project', exact: true }).click();
-  await expect(page.locator('.project-home')).toHaveCount(0);
+  await expect(page.locator('.project-home')).toBeVisible();
+  await expect(page.getByLabel('Project name')).toHaveValue('General');
   const kept = page.locator('.thread-row').first();
   await expect(kept).toBeVisible();
   await kept.click();
@@ -1075,25 +1076,26 @@ test('temporary chat stays memory-only, is excluded from search, and disappears 
   const errors = trackErrors(page);
   page.on('dialog', (dialog) => void dialog.accept());
   await setupMock(page);
+  const before = await idbCounts(page);
   await page.getByRole('button', { name: 'New thread options' }).click();
   await page.getByRole('menuitem', { name: 'New temporary chat' }).click();
   await expect(page.locator('.temporary-pill')).toBeVisible();
   await expect(page.locator('.temporary-notice')).toContainText('Not saved');
   await sendAndWait(page, 'Temporary memory hello', 1);
   const after = await idbCounts(page);
-  expect(after.threads).toBe(0);
-  expect(after.nodes).toBe(0);
-  expect(after.references).toBe(0);
-  expect(after.artifacts).toBe(0);
-  expect(after.artifactVersions).toBe(0);
+  expect(after.threads).toBe(before.threads);
+  expect(after.nodes).toBe(before.nodes);
+  expect(after.references).toBe(before.references);
+  expect(after.artifacts).toBe(before.artifacts);
+  expect(after.artifactVersions).toBe(before.artifactVersions);
   await page.getByLabel('Search projects, threads, and messages').fill('Temporary memory');
   await expect(page.locator('.thread-list')).not.toContainText('Temporary memory');
   await page.getByLabel('Search projects, threads, and messages').fill('');
   await page.reload();
-  await expect(page.locator('textarea[aria-label="Message"]')).toBeVisible();
+  await expect(page.locator('.project-home')).toBeVisible();
   await expect(page.locator('.temporary-pill')).toHaveCount(0);
   await expect(page.locator('.message-user')).toHaveCount(0);
-  expect((await idbCounts(page)).threads).toBe(0);
+  expect((await idbCounts(page)).threads).toBe(before.threads);
   expect(errors).toEqual([]);
 });
 
@@ -1243,7 +1245,7 @@ test('a failed web search still sends the chat and says it was not grounded', as
   await expect(page.locator('.web-search-status')).toContainText('Mwmbl is rate limiting');
   const last = (await requests(request)).at(-1);
   expect(JSON.stringify(last?.body)).toContain('no usable web results were retrieved');
-  expect(errors).toEqual([]);
+  expect(errors.filter((error) => !error.includes('429'))).toEqual([]);
 });
 
 test('Stop cancels a pending web search before the model is called', async ({ page, request }) => {

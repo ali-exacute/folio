@@ -122,6 +122,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   const setThreadWebSearch = useApp((state) => state.setThreadWebSearch);
   const activeThreadId = useApp((state) => state.activeThreadId);
   const workspaces = useApp((state) => state.workspaces);
+  const projects = useApp((state) => state.projects);
+  const activeProjectId = useApp((state) => state.activeProjectId);
   const activeWorkspaceId = useApp((state) => state.activeWorkspaceId);
   const pushToast = useApp((state) => state.pushToast);
   const openModelPicker = useApp((state) => state.openModelPicker);
@@ -145,6 +147,7 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   const cancellableThreadId = thread?.id || activeThreadId;
   const archived = Boolean(thread?.archived);
   const workspace = thread ? workspaces.find((item) => item.id === (thread.workspaceId || workspaces[0]?.id)) || workspaces[0] || null : workspaces.find((item) => item.id === activeWorkspaceId) || workspaces[0] || null;
+  const project = projects.find((item) => item.id === (thread?.projectId || activeProjectId)) || null;
   const workspaceModelKey = workspace?.defaultModelKey && models[workspace.defaultModelKey] ? workspace.defaultModelKey : null;
   const modelKey = thread?.currentModelKey || workspaceModelKey || ui.lastModelKey;
   const model = modelKey ? models[modelKey] : undefined;
@@ -158,7 +161,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   const slashSkillMatches = slashActive ? skills.filter((skill) => !skill.error && (!slashQuery || (skill.slug + ' ' + skill.description).toLowerCase().includes(slashQuery))).slice(0, 6) : [];
   const threadSkillSlugs = thread?.skillSlugs || [];
   const workspaceSkillSlugs = workspace?.skillSlugs || [];
-  const effectiveSkillSlugs = Array.from(new Set([...workspaceSkillSlugs, ...threadSkillSlugs]));
+  const projectSkillSlugs = project?.skillSlugs || [];
+  const effectiveSkillSlugs = Array.from(new Set([...workspaceSkillSlugs, ...projectSkillSlugs, ...threadSkillSlugs]));
 
   const setValue = (next: string) => {
     if (editing) setEditText(next);
@@ -182,8 +186,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   }, [slashActive, githubConfig.repo, skillsLoaded, skillsLoading, loadSkills]);
 
   useEffect(() => {
-    if (workspaceSkillSlugs.length && !skillsLoaded && !skillsLoading) void loadSkills();
-  }, [workspace?.id, workspaceSkillSlugs.length, skillsLoaded, skillsLoading, loadSkills]);
+    if ((workspaceSkillSlugs.length || projectSkillSlugs.length) && !skillsLoaded && !skillsLoading) void loadSkills();
+  }, [workspace?.id, workspaceSkillSlugs.length, project?.id, projectSkillSlugs.length, skillsLoaded, skillsLoading, loadSkills]);
 
   useEffect(() => {
     if (!editing) return;
@@ -413,9 +417,9 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
           <div className="skills-strip-list">
             {effectiveSkillSlugs.map((slug) => {
               const skill = skills.find((item) => item.slug === slug);
-              const inherited = workspaceSkillSlugs.includes(slug);
+              const inherited = workspaceSkillSlugs.includes(slug) || projectSkillSlugs.includes(slug);
               if (inherited) {
-                return <span key={slug} className={'skill-chip is-inherited' + (!skill || skill.error ? ' is-missing' : '')} title="Default skill for this workspace">{skill?.name || slug}</span>;
+                return <span key={slug} className={'skill-chip is-inherited' + (!skill || skill.error ? ' is-missing' : '')} title="Default skill for this project">{skill?.name || slug}</span>;
               }
               return (
                 <button key={slug} type="button" className={'skill-chip' + (!skill || skill.error ? ' is-missing' : '')} onClick={() => { if (thread) void setThreadSkill(thread.id, slug, false); }} title="Remove skill from this thread">

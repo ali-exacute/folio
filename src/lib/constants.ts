@@ -9,6 +9,8 @@ export const SESSION_SECRET_KEY = 'folio.secrets.session.v1';
 export const BACKUP_VERSION = 2;
 export const DEFAULT_WORKSPACE_ID = 'ws_default';
 export const DEFAULT_WORKSPACE_NAME = 'General';
+export const DEFAULT_PROJECT_ID = 'project_default';
+export const DEFAULT_PROJECT_NAME = 'General';
 
 export function defaultGeneration(): GenerationSettings {
   return { temperature: 0.7, topP: 1, maxTokens: undefined, reasoningEffort: 'high', stream: true };

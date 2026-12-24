@@ -145,6 +145,7 @@ export interface Project {
   accent?: string;
   instructions: string;
   defaultModelKey: string | null;
+  skillSlugs?: string[];
   createdAt: number;
   updatedAt: number;
 }
@@ -162,6 +163,7 @@ export interface Workspace {
 export interface Folder {
   id: string;
   workspaceId: string;
+  projectId: string;
   name: string;
   createdAt: number;
   updatedAt: number;

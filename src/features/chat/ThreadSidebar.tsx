@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { motion, useReducedMotion } from 'motion/react';
-import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Copy, Folder as FolderIcon, FolderPlus, GitFork, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Share2, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Copy, Folder as FolderIcon, FolderKanban, FolderPlus, GitFork, MoreHorizontal, Pencil, Pin, PinOff, Plus, Search, Share2, Trash2, X } from 'lucide-react';
 import { useApp } from '../../store/app';
 import { Modal } from '../../components/Modal';
 import { copyText } from '../../lib/ui/clipboard';
 import { threadToMarkdown } from '../../lib/chat/export';
 import { latestDescendant } from '../../lib/chat/tree';
 import { formatRelative } from '../../lib/format';
-import { DEFAULT_WORKSPACE_ID } from '../../lib/constants';
-import type { Folder, MessageNode, Thread } from '../../types';
+import { DEFAULT_PROJECT_ID } from '../../lib/constants';
+import type { Folder, MessageNode, Project, Thread } from '../../types';
 
 function findMatchNode(nodes: Record<string, MessageNode>, threadId: string, query: string): MessageNode | null {
   const lower = query.toLowerCase();
@@ -35,14 +35,20 @@ function snippetFor(node: MessageNode | null, query: string): string {
 
 interface ThreadGroup { key: string; label: string; items: Thread[]; folder?: Folder }
 
+function sortProjects(projects: Project[]): Project[] {
+  return [...projects].sort((a, b) => {
+    if (a.id === DEFAULT_PROJECT_ID) return -1;
+    if (b.id === DEFAULT_PROJECT_ID) return 1;
+    return a.createdAt - b.createdAt;
+  });
+}
+
 export function ThreadSidebar() {
   const threads = useApp((state) => state.threads);
   const nodes = useApp((state) => state.nodes);
   const references = useApp((state) => state.references);
   const models = useApp((state) => state.models);
   const activeThreadId = useApp((state) => state.activeThreadId);
-  const activeWorkspaceId = useApp((state) => state.activeWorkspaceId);
-  const workspaces = useApp((state) => state.workspaces);
   const folders = useApp((state) => state.folders);
   const sidebarOpen = useApp((state) => state.sidebarOpen);
   const setSidebarOpen = useApp((state) => state.setSidebarOpen);
@@ -57,16 +63,14 @@ export function ThreadSidebar() {
   const openSettings = useApp((state) => state.openSettings);
   const connections = useApp((state) => state.connections);
   const pushToast = useApp((state) => state.pushToast);
-  const selectWorkspace = useApp((state) => state.selectWorkspace);
-  const openWorkspaceEditor = useApp((state) => state.openWorkspaceEditor);
   const createFolder = useApp((state) => state.createFolder);
   const updateFolder = useApp((state) => state.updateFolder);
   const deleteFolder = useApp((state) => state.deleteFolder);
-  const moveThread = useApp((state) => state.moveThread);
   const projects = useApp((state) => state.projects);
   const activeProjectId = useApp((state) => state.activeProjectId);
   const openProject = useApp((state) => state.openProject);
   const createProject = useApp((state) => state.createProject);
+  const createThread = useApp((state) => state.createThread);
   const newTemporaryThread = useApp((state) => state.newTemporaryThread);
   const moveThreadToProject = useApp((state) => state.moveThreadToProject);
   const openShareDialog = useApp((state) => state.openShareDialog);
@@ -79,7 +83,7 @@ export function ThreadSidebar() {
   const [folderDialog, setFolderDialog] = useState<{ mode: 'new' } | { mode: 'rename'; folder: Folder } | null>(null);
   const [folderName, setFolderName] = useState('');
   const [moveTarget, setMoveTarget] = useState<Thread | null>(null);
-  const [moveWorkspaceId, setMoveWorkspaceId] = useState('');
+  const [moveProjectId, setMoveProjectId] = useState('');
   const [moveFolderId, setMoveFolderId] = useState('');
   const reducedMotion = useReducedMotion();
   const [isMobile, setIsMobile] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 900px)').matches);
@@ -94,20 +98,24 @@ export function ThreadSidebar() {
 
   const query = search.trim();
   const lowerQuery = query.toLowerCase();
-  const activeWorkspaceKey = activeWorkspaceId || DEFAULT_WORKSPACE_ID;
-  const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceKey) || workspaces[0] || null;
-  const workspaceThreads = useMemo(() => threads.filter((thread) => !thread.temporary && (thread.workspaceId || DEFAULT_WORKSPACE_ID) === activeWorkspaceKey), [threads, activeWorkspaceKey]);
-  const workspaceFolders = useMemo(() => folders.filter((folder) => folder.workspaceId === activeWorkspaceKey).sort((a, b) => a.createdAt - b.createdAt), [folders, activeWorkspaceKey]);
-  const archivedCount = workspaceThreads.filter((thread) => thread.archived).length;
+  const sortedProjects = useMemo(() => sortProjects(projects), [projects]);
+  const activeProject = projects.find((project) => project.id === activeProjectId) || projects.find((project) => project.id === DEFAULT_PROJECT_ID) || projects[0] || null;
+  const projectKey = activeProject?.id || DEFAULT_PROJECT_ID;
+  const projectThreads = useMemo(() => threads.filter((thread) => !thread.temporary && (thread.projectId || DEFAULT_PROJECT_ID) === projectKey), [threads, projectKey]);
+  const projectFolders = useMemo(() => folders.filter((folder) => folder.projectId === projectKey).sort((a, b) => a.createdAt - b.createdAt), [folders, projectKey]);
+  const archivedCount = projectThreads.filter((thread) => thread.archived).length;
   const projectById = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
+  const folderById = useMemo(() => new Map(folders.map((folder) => [folder.id, folder])), [folders]);
   const searchProjectMatches = useMemo(() => query ? projects.filter((project) => project.name.toLowerCase().includes(lowerQuery)) : [], [projects, query, lowerQuery]);
 
   const rows = useMemo(() => {
-    const list = query ? threads.filter((thread) => !thread.temporary) : workspaceThreads.filter((thread) => (showArchived ? true : !thread.archived));
+    const list = query ? threads.filter((thread) => !thread.temporary) : projectThreads.filter((thread) => (showArchived ? true : !thread.archived));
     const filtered = query ? list.filter((thread) => {
       if (thread.title.toLowerCase().includes(lowerQuery)) return true;
       const project = thread.projectId ? projectById.get(thread.projectId) : null;
       if (project?.name.toLowerCase().includes(lowerQuery)) return true;
+      const folder = thread.folderId ? folderById.get(thread.folderId) : null;
+      if (folder?.name.toLowerCase().includes(lowerQuery)) return true;
       return Boolean(findMatchNode(nodes, thread.id, query));
     }) : list;
     return [...filtered].sort((a, b) => {
@@ -115,7 +123,7 @@ export function ThreadSidebar() {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });
-  }, [workspaceThreads, threads, nodes, query, lowerQuery, showArchived, projectById]);
+  }, [projectThreads, threads, nodes, query, lowerQuery, showArchived, projectById, folderById]);
 
   const openRow = async (thread: Thread) => {
     if (query) {
@@ -141,23 +149,25 @@ export function ThreadSidebar() {
   const rest = rows.filter((thread) => !(thread.pinned && !thread.archived));
   const groups: ThreadGroup[] = query ? [{ key: 'results', label: 'Thread results', items: rows }] : [
     ...(pinned.length ? [{ key: 'pinned', label: 'Pinned', items: pinned }] : []),
-    ...workspaceFolders.map((folder) => ({ key: 'folder-' + folder.id, label: folder.name, folder, items: rest.filter((thread) => thread.folderId === folder.id) })),
+    ...projectFolders.map((folder) => ({ key: 'folder-' + folder.id, label: folder.name, folder, items: rest.filter((thread) => thread.folderId === folder.id) })),
     ...(() => {
-      const unfiled = rest.filter((thread) => !thread.folderId || !workspaceFolders.some((folder) => folder.id === thread.folderId));
-      return unfiled.length ? [{ key: 'unfiled', label: 'Unfiled', items: unfiled }] : [];
+      const unfiled = rest.filter((thread) => !thread.folderId || !projectFolders.some((folder) => folder.id === thread.folderId));
+      return unfiled.length ? [{ key: 'unfiled', label: 'No folder', items: unfiled }] : [];
     })(),
   ];
   const visibleGroups = groups.filter((group) => group.folder || group.items.length > 0);
 
   const openMove = (thread: Thread) => {
     setMoveTarget(thread);
-    setMoveWorkspaceId(thread.workspaceId || activeWorkspaceKey);
-    setMoveFolderId(thread.folderId || '');
+    const targetProject = thread.projectId && projectById.has(thread.projectId) ? thread.projectId : DEFAULT_PROJECT_ID;
+    setMoveProjectId(targetProject);
+    const folder = thread.folderId ? folderById.get(thread.folderId) : null;
+    setMoveFolderId(folder?.projectId === targetProject ? folder.id : '');
   };
 
   const saveMove = async () => {
-    if (!moveTarget || !moveWorkspaceId) return;
-    await moveThread(moveTarget.id, moveWorkspaceId, moveFolderId || null);
+    if (!moveTarget || !moveProjectId) return;
+    await moveThreadToProject(moveTarget.id, moveProjectId, moveFolderId || null);
     setMoveTarget(null);
     pushToast('Thread moved.', 'success');
   };
@@ -169,7 +179,7 @@ export function ThreadSidebar() {
     const clean = folderName.trim();
     if (!clean || !folderDialog) return;
     try {
-      if (folderDialog.mode === 'new') await createFolder(activeWorkspaceKey, clean);
+      if (folderDialog.mode === 'new') await createFolder(projectKey, clean);
       else await updateFolder(folderDialog.folder.id, { name: clean });
       setFolderDialog(null);
     } catch (error) {
@@ -178,21 +188,20 @@ export function ThreadSidebar() {
   };
 
   const removeFolder = async (folder: Folder) => {
-    if (!window.confirm('Delete folder "' + folder.name + '"? Threads inside will move to Unfiled.')) return;
+    if (!window.confirm('Delete folder "' + folder.name + '"? Threads inside will stay in the project.')) return;
     await deleteFolder(folder.id);
-    pushToast('Folder deleted.', 'info');
+    pushToast('Folder deleted. Threads stayed in the project.', 'info');
   };
 
   const toggleFolder = (folderId: string) => {
     setCollapsedFolders((current) => current.includes(folderId) ? current.filter((id) => id !== folderId) : [...current, folderId]);
   };
 
-  const moveFolderOptions = folders.filter((folder) => folder.workspaceId === moveWorkspaceId).sort((a, b) => a.createdAt - b.createdAt);
+  const moveFolderOptions = folders.filter((folder) => folder.projectId === moveProjectId).sort((a, b) => a.createdAt - b.createdAt);
 
   const renderRow = (thread: Thread) => {
     const match = query ? findMatchNode(nodes, thread.id, query) : null;
     const model = thread.currentModelKey ? models[thread.currentModelKey] : undefined;
-    const project = thread.projectId ? projectById.get(thread.projectId) : null;
     const snippet = snippetFor(match, query);
     return (
       <div key={thread.id} className={'thread-row' + (thread.id === activeThreadId ? ' is-active' : '') + (thread.archived ? ' is-archived' : '')}>
@@ -201,7 +210,7 @@ export function ThreadSidebar() {
             {thread.pinned ? <Pin size={12} className="thread-pin" /> : null}
             <span className="thread-title">{thread.title}</span>
           </span>
-          <span className="thread-meta">{project ? project.name + ' · ' : ''}{model ? model.modelId : 'No model'} · {formatRelative(thread.updatedAt)}</span>
+          <span className="thread-meta">{model ? model.modelId : 'No model'} · {formatRelative(thread.updatedAt)}</span>
           {snippet ? <span className="thread-snippet">{snippet}</span> : null}
         </button>
         <DropdownMenu.Root>
@@ -217,21 +226,8 @@ export function ThreadSidebar() {
                 <Pencil size={15} /> Rename
               </DropdownMenu.Item>
               <DropdownMenu.Item className="menu-item" onSelect={() => openMove(thread)}>
-                <FolderIcon size={15} /> Move to…
+                <FolderIcon size={15} /> Move…
               </DropdownMenu.Item>
-              <DropdownMenu.Sub>
-                <DropdownMenu.SubTrigger className="menu-item"><FolderIcon size={15} /> Move to project</DropdownMenu.SubTrigger>
-                <DropdownMenu.Portal>
-                  <DropdownMenu.SubContent className="menu-content" sideOffset={6}>
-                    <DropdownMenu.Item className="menu-item" onSelect={() => void moveThreadToProject(thread.id, null)}>{!thread.projectId ? <Check size={14} /> : null} No project</DropdownMenu.Item>
-                    {projects.map((item) => (
-                      <DropdownMenu.Item key={item.id} className="menu-item" onSelect={() => void moveThreadToProject(thread.id, item.id)}>
-                        {item.id === thread.projectId ? <Check size={14} /> : <span className="menu-spacer" />}<span className="workspace-option-name">{item.name}</span>
-                      </DropdownMenu.Item>
-                    ))}
-                  </DropdownMenu.SubContent>
-                </DropdownMenu.Portal>
-              </DropdownMenu.Sub>
               <DropdownMenu.Item className="menu-item" onSelect={() => void forkThread(thread.id)}>
                 <GitFork size={15} /> Fork from latest
               </DropdownMenu.Item>
@@ -257,7 +253,11 @@ export function ThreadSidebar() {
 
   const addProject = async () => {
     await createProject({ name: 'New project' });
-    pushToast('Project created. Add instructions and sources.', 'success');
+    pushToast('Project created. Add instructions, folders, and sources.', 'success');
+  };
+
+  const newThreadInFolder = (folder: Folder) => {
+    void createThread({ projectId: folder.projectId, folderId: folder.id });
   };
 
   return (
@@ -278,42 +278,42 @@ export function ThreadSidebar() {
           <div className="brand">Folio<span className="brand-dot">.</span></div>
           <button type="button" className="icon-btn sidebar-close" onClick={() => setSidebarOpen(false)} aria-label="Close threads"><X size={18} /></button>
         </div>
-        <div className="sidebar-workspace-row">
+        <div className="sidebar-project-row">
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
-              <button type="button" className="workspace-trigger" aria-label={'Switch workspace: ' + (activeWorkspace?.name || 'Workspace')} title="Switch workspace">
-                <span className="workspace-trigger-name">{activeWorkspace?.name || 'Workspace'}</span>
+              <button type="button" className="project-trigger" title="Switch project">
+                <span className="sr-only">Switch project: </span>
+                <FolderKanban size={15} aria-hidden="true" />
+                <span className="project-trigger-name">{activeProject?.name || 'General'}</span>
+                <span className="project-trigger-count">{projectThreads.filter((thread) => !thread.archived).length}</span>
                 <ChevronDown size={14} aria-hidden="true" />
               </button>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content className="menu-content workspace-menu" align="start" sideOffset={4}>
-                <DropdownMenu.RadioGroup value={activeWorkspaceKey}>
-                  {workspaces.map((workspace) => (
-                    <DropdownMenu.RadioItem key={workspace.id} value={workspace.id} className="menu-item" onSelect={() => selectWorkspace(workspace.id)}>
-                      <span className="workspace-option-name">{workspace.name}</span>
+              <DropdownMenu.Content className="menu-content project-menu" align="start" sideOffset={4}>
+                <div className="menu-heading">Projects</div>
+                <DropdownMenu.RadioGroup value={projectKey}>
+                  {sortedProjects.map((project) => (
+                    <DropdownMenu.RadioItem key={project.id} value={project.id} className="menu-item" onSelect={() => openProject(project.id)}>
+                      <span className="project-accent-dot" style={project.accent ? { background: project.accent } : undefined} />
+                      <span className="workspace-option-name">{project.name}</span>
+                      {project.id === DEFAULT_PROJECT_ID ? <span className="project-default-label">Default</span> : null}
+                      <span className="project-menu-count">{threads.filter((thread) => thread.projectId === project.id && !thread.temporary).length}</span>
                       <DropdownMenu.ItemIndicator className="menu-check"><Check size={14} aria-hidden="true" /></DropdownMenu.ItemIndicator>
                     </DropdownMenu.RadioItem>
                   ))}
                 </DropdownMenu.RadioGroup>
                 <DropdownMenu.Separator className="menu-separator" />
-                <DropdownMenu.Item className="menu-item" onSelect={() => openWorkspaceEditor(null)}><Plus size={15} /> New workspace…</DropdownMenu.Item>
-                {activeWorkspace ? <DropdownMenu.Item className="menu-item" onSelect={() => openWorkspaceEditor(activeWorkspace.id)}><Pencil size={15} /> Workspace settings…</DropdownMenu.Item> : null}
-                <DropdownMenu.Item className="menu-item" onSelect={openNewFolder}><FolderPlus size={15} /> New folder…</DropdownMenu.Item>
+                <DropdownMenu.Item className="menu-item" onSelect={() => void addProject()}><Plus size={15} /> New project</DropdownMenu.Item>
+                {activeProject ? <DropdownMenu.Item className="menu-item" onSelect={() => openProject(activeProject.id)}><Pencil size={15} /> Project settings</DropdownMenu.Item> : null}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-          <button type="button" className="icon-btn workspace-add-folder" onClick={openNewFolder} aria-label="New folder" title="New folder"><FolderPlus size={16} /></button>
-        </div>
-        <div className="sidebar-projects">
-          <div className="sidebar-section-head"><h2>Projects</h2><button type="button" className="icon-btn" onClick={() => void addProject()} aria-label="New project" title="New project"><Plus size={15} /></button></div>
-          {projects.length ? <div className="project-nav-list">{projects.map((project) => {
-            const count = threads.filter((thread) => thread.projectId === project.id && !thread.temporary).length;
-            return <button key={project.id} type="button" className={'project-nav-row' + (activeProjectId === project.id ? ' is-active' : '')} onClick={() => openProject(project.id)} aria-current={activeProjectId === project.id ? 'page' : undefined}><span className="project-accent-dot" style={project.accent ? { background: project.accent } : undefined} /><span className="project-nav-name">{project.name}</span><span className="project-nav-count">{count}</span></button>;
-          })}</div> : <p className="sidebar-projects-empty">No projects yet.</p>}
+          <button type="button" className="icon-btn" onClick={() => void addProject()} aria-label="New project" title="New project"><Plus size={16} /></button>
         </div>
         <div className="new-thread-row">
           <button type="button" className="btn btn-primary new-thread-btn" onClick={newThread}><Plus size={16} /> New thread</button>
+          <button type="button" className="icon-btn new-folder-btn" onClick={openNewFolder} aria-label="New folder" title="New folder"><FolderPlus size={16} /></button>
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <button type="button" className="icon-btn new-thread-more" aria-label="New thread options" title="New thread options"><ChevronDown size={15} /></button>
@@ -340,15 +340,16 @@ export function ThreadSidebar() {
           ) : null}
           {visibleGroups.length === 0 && searchProjectMatches.length === 0 ? (
             <div className="sidebar-empty">
-              {query ? <p>No threads match that search.</p> : <p>No threads yet. Start one with the button above.</p>}
+              {query ? <p>No threads match that search.</p> : <p>No threads in {activeProject?.name || 'this project'} yet. Start one with the button above.</p>}
             </div>
           ) : visibleGroups.map((group) => group.folder ? (
             <section key={group.key} className="thread-group folder-group">
               <div className="folder-head">
                 <button type="button" className="folder-toggle" aria-expanded={!collapsedFolders.includes(group.folder!.id)} onClick={() => toggleFolder(group.folder!.id)}>
                   {collapsedFolders.includes(group.folder!.id) ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                  <FolderIcon size={13} /><span>{group.folder!.name}</span>
+                  <FolderIcon size={13} /><span>{group.folder!.name}</span><span className="folder-count">{group.items.length}</span>
                 </button>
+                <button type="button" className="icon-btn folder-add-thread" aria-label={'New thread in ' + group.folder!.name} title="New thread in this folder" onClick={() => newThreadInFolder(group.folder as Folder)}><Plus size={14} /></button>
                 <DropdownMenu.Root>
                   <DropdownMenu.Trigger asChild>
                     <button type="button" className="icon-btn folder-more" aria-label={'Actions for folder ' + group.folder!.name}><MoreHorizontal size={15} /></button>
@@ -387,13 +388,13 @@ export function ThreadSidebar() {
       <Modal open={renameTarget !== null} onOpenChange={(open) => { if (!open) setRenameTarget(null); }} title="Rename thread" size="sm" footer={<div className="modal-actions-right"><button type="button" className="btn" onClick={() => setRenameTarget(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={!renameText.trim()} onClick={() => { if (renameTarget) { void renameThread(renameTarget.id, renameText); setRenameTarget(null); } }}>Rename</button></div>}>
         <label className="field"><span>Thread title</span><input autoFocus value={renameText} onChange={(event) => setRenameText(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && renameText.trim() && renameTarget) { event.preventDefault(); void renameThread(renameTarget.id, renameText); setRenameTarget(null); } }} /></label>
       </Modal>
-      <Modal open={folderDialog !== null} onOpenChange={(open) => { if (!open) setFolderDialog(null); }} title={folderDialog?.mode === 'new' ? 'New folder' : 'Rename folder'} size="sm" footer={<div className="modal-actions-right"><button type="button" className="btn" onClick={() => setFolderDialog(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={!folderName.trim()} onClick={() => void saveFolder()}>{folderDialog?.mode === 'new' ? 'Create folder' : 'Rename folder'}</button></div>}>
+      <Modal open={folderDialog !== null} onOpenChange={(open) => { if (!open) setFolderDialog(null); }} title={folderDialog?.mode === 'new' ? 'New folder' : 'Rename folder'} description={folderDialog?.mode === 'new' ? 'Folders live inside ' + (activeProject?.name || 'this project') + '.' : undefined} size="sm" footer={<div className="modal-actions-right"><button type="button" className="btn" onClick={() => setFolderDialog(null)}>Cancel</button><button type="button" className="btn btn-primary" disabled={!folderName.trim()} onClick={() => void saveFolder()}>{folderDialog?.mode === 'new' ? 'Create folder' : 'Rename folder'}</button></div>}>
         <label className="field"><span>Folder name</span><input autoFocus value={folderName} onChange={(event) => setFolderName(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && folderName.trim()) { event.preventDefault(); void saveFolder(); } }} placeholder="e.g. Client drafts" /></label>
       </Modal>
       <Modal open={moveTarget !== null} onOpenChange={(open) => { if (!open) setMoveTarget(null); }} title="Move thread" description={moveTarget ? moveTarget.title : undefined} size="sm" footer={<div className="modal-actions-right"><button type="button" className="btn" onClick={() => setMoveTarget(null)}>Cancel</button><button type="button" className="btn btn-primary" onClick={() => void saveMove()}>Move thread</button></div>}>
         <div className="form-grid">
-          <label className="field"><span>Workspace</span><select value={moveWorkspaceId} onChange={(event) => { setMoveWorkspaceId(event.target.value); setMoveFolderId(''); }}>{workspaces.map((workspace) => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}</select></label>
-          <label className="field"><span>Folder</span><select value={moveFolderId} onChange={(event) => setMoveFolderId(event.target.value)}><option value="">Unfiled</option>{moveFolderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select></label>
+          <label className="field"><span>Project</span><select value={moveProjectId} onChange={(event) => { setMoveProjectId(event.target.value); setMoveFolderId(''); }}>{sortedProjects.map((project) => <option key={project.id} value={project.id}>{project.name}{project.id === DEFAULT_PROJECT_ID ? ' (Default)' : ''}</option>)}</select></label>
+          <label className="field"><span>Folder</span><select value={moveFolderId} onChange={(event) => setMoveFolderId(event.target.value)}><option value="">No folder</option>{moveFolderOptions.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}</select></label>
         </div>
       </Modal>
     </>

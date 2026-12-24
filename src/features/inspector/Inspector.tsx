@@ -72,10 +72,11 @@ export function Inspector() {
   const effectiveRefs = useMemo(() => [...projectRefs, ...threadRefs.filter((reference) => !projectRefs.some((item) => item.id === reference.id))], [projectRefs, threadRefs]);
   const workspace = thread ? workspaces.find((item) => item.id === (thread.workspaceId || workspaces[0]?.id)) || workspaces[0] || null : null;
   const project = thread?.projectId ? projects.find((item) => item.id === thread.projectId) || null : null;
-  const activeSkills = useMemo(() => thread ? resolveThreadSkills(thread, skills, workspace).skills : [], [thread, skills, workspace]);
+  const activeSkills = useMemo(() => thread ? resolveThreadSkills(thread, skills, workspace, project).skills : [], [thread, skills, workspace, project]);
   const workspaceSkillSlugs = workspace?.skillSlugs || [];
+  const projectSkillSlugs = project?.skillSlugs || [];
   const threadSkillSlugs = thread?.skillSlugs || [];
-  const effectiveSkillSlugs = Array.from(new Set([...workspaceSkillSlugs, ...threadSkillSlugs]));
+  const effectiveSkillSlugs = Array.from(new Set([...workspaceSkillSlugs, ...projectSkillSlugs, ...threadSkillSlugs]));
   const path = useMemo(() => thread ? getPath(nodes, thread.activeLeafId) : [], [nodes, thread]);
   const modelKey = thread?.currentModelKey || lastModelKey;
   const profile = modelKey ? models[modelKey] : undefined;
@@ -187,11 +188,11 @@ export function Inspector() {
               <div className="ref-list">
                 {effectiveSkillSlugs.map((slug) => {
                   const skill = skills.find((item) => item.slug === slug);
-                  const inherited = workspaceSkillSlugs.includes(slug);
+                  const inherited = workspaceSkillSlugs.includes(slug) || projectSkillSlugs.includes(slug);
                   return (
                     <div key={slug} className={'ref-row skill-inspector-row' + (!skill || skill.error ? ' is-off' : '') + (inherited ? ' is-inherited' : '')}>
                       <Sparkles size={14} aria-hidden="true" />
-                      <div className="skill-inspector-main"><span className="ref-title">{skill?.name || slug}</span><span className="ref-preview">{skill?.error || skill?.description || 'Skill not loaded.'}</span>{inherited ? <span className="skill-origin">Workspace</span> : null}</div>
+                      <div className="skill-inspector-main"><span className="ref-title">{skill?.name || slug}</span><span className="ref-preview">{skill?.error || skill?.description || 'Skill not loaded.'}</span>{inherited ? <span className="skill-origin">Project</span> : null}</div>
                       {!inherited ? <button type="button" className="icon-btn" onClick={() => void setThreadSkill(thread.id, slug, false)} aria-label={'Remove ' + slug} title="Remove skill from this thread"><X size={14} /></button> : null}
                     </div>
                   );

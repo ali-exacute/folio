@@ -3,8 +3,8 @@ import type { ProviderImage, ProviderMessage } from '../providers';
 import { getAttachment } from '../storage/db';
 import { blobToBase64 } from '../images/process';
 
-export function resolveThreadSkills(thread: Thread | null, skills: LoadedSkill[], workspace?: Workspace | null): { skills: LoadedSkill[]; missing: string[] } {
-  const slugs = Array.from(new Set([...(workspace?.skillSlugs || []), ...(thread?.skillSlugs || [])]));
+export function resolveThreadSkills(thread: Thread | null, skills: LoadedSkill[], workspace?: Workspace | null, project?: Project | null): { skills: LoadedSkill[]; missing: string[] } {
+  const slugs = Array.from(new Set([...(workspace?.skillSlugs || []), ...(project?.skillSlugs || []), ...(thread?.skillSlugs || [])]));
   const resolved = slugs.map((slug) => skills.find((skill) => skill.slug === slug && !skill.error)).filter(Boolean) as LoadedSkill[];
   const missing = slugs.filter((slug) => !resolved.some((skill) => skill.slug === slug));
   return { skills: resolved, missing };

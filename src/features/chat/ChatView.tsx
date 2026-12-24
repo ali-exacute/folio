@@ -51,6 +51,7 @@ export function WelcomeView() {
 export function ChatView() {
   const thread = useApp((state) => state.activeThreadId ? state.threads.find((item) => item.id === state.activeThreadId) || null : null);
   const activeProjectId = useApp((state) => state.activeProjectId);
+  const connections = useApp((state) => state.connections);
   const nodes = useApp((state) => state.nodes);
   const compareView = useApp((state) => state.compareView);
   const setActiveLeaf = useApp((state) => state.setActiveLeaf);
@@ -127,7 +128,7 @@ export function ChatView() {
     });
   };
 
-  if (!thread) return activeProjectId ? <Suspense fallback={null}><LazyProjectHome /></Suspense> : <WelcomeView />;
+  if (!thread) return connections.length > 0 && activeProjectId ? <Suspense fallback={null}><LazyProjectHome /></Suspense> : <WelcomeView />;
   if (displayPath.length === 0 && !compare) {
     return (
       <div className="chat-pane is-empty">
