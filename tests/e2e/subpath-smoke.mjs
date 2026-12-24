@@ -59,6 +59,7 @@ try {
   await dialog.getByRole('button', { name: 'Save connection' }).click();
   await page.getByRole('dialog', { name: 'Choose a model' }).waitFor({ timeout: 15000 });
   await page.locator('.model-row').filter({ hasText: 'mock-reasoner' }).click();
+  await page.getByRole('dialog', { name: 'Choose a model' }).waitFor({ state: 'detached', timeout: 10000 });
   const area = page.locator('textarea[aria-label="Message"]');
   await area.fill('Subpath production hello');
   await area.press('Enter');
