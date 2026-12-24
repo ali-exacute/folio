@@ -5,6 +5,7 @@ import { useApp } from '../../store/app';
 import { Markdown } from '../../components/Markdown';
 import { ReasoningPanel } from '../../components/Reasoning';
 import { AttachmentList } from '../../components/AttachmentView';
+import { WebSources } from '../../components/WebSources';
 import { siblingInfo } from '../../lib/chat/tree';
 import { regenerateNode, retryNode, stopNode } from '../../lib/chat/runtime';
 import { copyText } from '../../lib/ui/clipboard';
@@ -37,6 +38,7 @@ export function Message({ node, onEdit, onBranch, isLatestAssistant }: {
   const siblings = siblingInfo(nodes, node);
   const notice = node.role === 'assistant' ? finishNotice(node.finishReason) : null;
   const streaming = node.status === 'streaming';
+  const webPending = streaming && !node.webSearch && thread?.webSearchEnabled !== false;
   const revisionArtifact = pendingArtifactRevision && pendingArtifactRevision.threadId === node.threadId && node.createdAt >= pendingArtifactRevision.since
     ? artifacts.find((artifact) => artifact.id === pendingArtifactRevision.artifactId) || null : null;
   const showRevisionOffer = Boolean(revisionArtifact && isLatestAssistant && node.role === 'assistant' && node.status === 'complete' && node.text.trim());
@@ -104,7 +106,8 @@ export function Message({ node, onEdit, onBranch, isLatestAssistant }: {
         {branchNav}
       </div>
       <ReasoningPanel reasoning={node.reasoning} streaming={streaming} hasText={Boolean(node.text)} />
-      {streaming && !node.text && !node.reasoning ? <div className="thinking-line"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token…</div> : null}
+      <WebSources web={node.webSearch} pending={webPending} />
+      {streaming && !node.text && !node.reasoning && !webPending ? <div className="thinking-line"><span className="thinking-dots" aria-hidden="true"><i /><i /><i /></span> Waiting for the first token…</div> : null}
       {node.text ? <Markdown text={node.text} className={streaming ? 'is-streaming' : ''} artifactContext={{ threadId: node.threadId, nodeId: node.id, status: node.status }} /> : null}
       {streaming && node.text ? <span className="stream-caret" aria-hidden="true" /> : null}
       {node.status === 'error' ? (

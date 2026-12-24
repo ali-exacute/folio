@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { ArrowUp, BookOpen, FileText, GitCompare, Image as ImageIcon, Paperclip, Sparkles, Square, X } from 'lucide-react';
+import { ArrowUp, BookOpen, FileText, GitCompare, Globe, Image as ImageIcon, Paperclip, Sparkles, Square, X } from 'lucide-react';
 import { Modal } from '../../components/Modal';
 import { EffortMenu } from '../../components/EffortMenu';
 import { CompareModelPicker } from '../compare/CompareModelPicker';
@@ -119,6 +119,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
   const githubConfig = useApp((state) => state.githubConfig);
   const loadSkills = useApp((state) => state.loadSkills);
   const setThreadSkill = useApp((state) => state.setThreadSkill);
+  const setThreadWebSearch = useApp((state) => state.setThreadWebSearch);
+  const activeThreadId = useApp((state) => state.activeThreadId);
   const workspaces = useApp((state) => state.workspaces);
   const activeWorkspaceId = useApp((state) => state.activeWorkspaceId);
   const pushToast = useApp((state) => state.pushToast);
@@ -139,6 +141,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
 
   const value = editing ? editText : thread ? thread.draft : emptyDraft;
   const streaming = Boolean(thread && hasStreamingNode(nodes, thread.id));
+  const webEnabled = thread?.webSearchEnabled !== false;
+  const cancellableThreadId = thread?.id || activeThreadId;
   const archived = Boolean(thread?.archived);
   const workspace = thread ? workspaces.find((item) => item.id === (thread.workspaceId || workspaces[0]?.id)) || workspaces[0] || null : workspaces.find((item) => item.id === activeWorkspaceId) || workspaces[0] || null;
   const workspaceModelKey = workspace?.defaultModelKey && models[workspace.defaultModelKey] ? workspace.defaultModelKey : null;
@@ -324,6 +328,12 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
     focusComposer();
   };
 
+  const toggleWebSearch = async () => {
+    if (thread) await setThreadWebSearch(thread.id, !webEnabled);
+    else await createThread({ webSearchEnabled: false });
+    focusComposer();
+  };
+
   const submit = async () => {
     if (submitting || streaming || archived) return;
     const text = value;
@@ -485,6 +495,7 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
           <div className="composer-tools">
             <button type="button" className="icon-btn" onClick={() => setAttachOpen(true)} disabled={archived || connections.length === 0} title="Attach from clipboard" aria-label="Attach from clipboard"><Paperclip size={18} /></button>
             <button type="button" className="icon-btn" onClick={startPromptMenu} disabled={archived || Boolean(editing) || connections.length === 0} title="Saved prompts" aria-label="Saved prompts"><BookOpen size={18} /></button>
+            <button type="button" className={'web-toggle' + (webEnabled ? ' is-active' : '')} aria-pressed={webEnabled} aria-label={'Web search ' + (webEnabled ? 'on' : 'off')} onClick={() => void toggleWebSearch()} disabled={archived} title={webEnabled ? 'Web search is on. The latest message is sent to Mwmbl. Click to turn it off.' : 'Web search is off. Click to search with Mwmbl.'}><Globe size={16} /><span>Web</span></button>
             <button type="button" className={'compare-toggle' + (compareMode.enabled ? ' is-active' : '')} onClick={() => setComparePickerOpen(true)} disabled={archived || Boolean(editing) || connections.length === 0} title="Compare models" aria-label="Compare models"><GitCompare size={16} /><span>Compare</span></button>
             {showEffort ? (
               <EffortMenu value={effort} disabled={archived} onChange={(next) => { if (thread) void updateGeneration(thread.id, { reasoningEffort: next }); else setPendingEffort(next); }} />
@@ -492,8 +503,8 @@ export function Composer({ thread, editing = null, onCancelEdit, onSubmitted }: 
             {model ? <span className="composer-model" title={model.modelId}>{model.modelId}</span> : <span className="composer-model composer-model-empty">No model</span>}
           </div>
           <div className="composer-actions">
-            {streaming ? (
-              <button type="button" className="send-btn stop-btn" onClick={() => { if (thread) stopThread(thread.id); }} aria-label="Stop generating"><Square size={15} fill="currentColor" /> Stop</button>
+            {streaming || (submitting && cancellableThreadId) ? (
+              <button type="button" className="send-btn stop-btn" onClick={() => { if (cancellableThreadId) stopThread(cancellableThreadId); }} aria-label="Stop generating"><Square size={15} fill="currentColor" /> Stop</button>
             ) : (
               <button type="submit" className="send-btn" disabled={!canSubmit} aria-label="Send message"><ArrowUp size={19} /></button>
             )}

@@ -188,7 +188,21 @@ async function mockGitHub(page: Page, state: GitHubTestState) {
   });
 }
 
-test.beforeEach(async ({ request }) => { await request.post(MOCK + '/__reset'); });
+async function mockMwmbl(page: Page, options: { queries?: string[]; status?: number; results?: unknown[]; delayMs?: number } = {}) {
+  const results = options.results || [{ url: 'https://example.org/web-note', title: [{ value: 'Example web note' }], extract: [{ value: 'Mwmbl excerpt supports this reply.' }], source: 'mwmbl' }];
+  await page.route('https://api.mwmbl.org/search**', async (route) => {
+    options.queries?.push(new URL(route.request().url()).searchParams.get('s') || '');
+    if (options.delayMs) await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+    try {
+      await route.fulfill({ status: options.status || 200, headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' }, body: JSON.stringify(options.status ? { detail: 'Search unavailable' } : results) });
+    } catch { /* the request may have been cancelled by Stop */ }
+  });
+}
+
+test.beforeEach(async ({ page, request }) => {
+  await request.post(MOCK + '/__reset');
+  await mockMwmbl(page);
+});
 
 test('first run: connect, stream rich Markdown, persist, and command palette', async ({ page }) => {
   const errors = trackErrors(page);
@@ -217,7 +231,7 @@ test('first run: connect, stream rich Markdown, persist, and command palette', a
   const darkViolations = (await new AxeBuilder({ page }).analyze()).violations.filter((violation) => ['serious', 'critical'].includes(violation.impact || ''));
   expect(darkViolations).toEqual([]);
   expect(errors).toEqual([]);
-  expect(external).toEqual([]);
+  expect(external.every((url) => new URL(url).hostname === 'api.mwmbl.org')).toBe(true);
 });
 
 test('gateway capabilities, visible effort selector, and live thinking stream', async ({ page, request }) => {
@@ -1143,7 +1157,7 @@ test('artifacts render safely, save and restore versions, and delete with their 
   counts = await idbCounts(page);
   expect(counts.artifacts).toBe(0);
   expect(counts.artifactVersions).toBe(0);
-  expect(external).toEqual([]);
+  expect(external.every((url) => new URL(url).hostname === 'api.mwmbl.org')).toBe(true);
   expect(errors.filter((error) => !error.includes("because the document's frame is sandboxed"))).toEqual([]);
 });
 
@@ -1192,4 +1206,55 @@ test('share links are read-only in a fresh browser, reject bad payloads, and sav
   expect(sharedErrors).toEqual([]);
   expect(errors).toEqual([]);
   await context.close();
+});
+
+test('web search works by default, shows sources, and can be turned off', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  const queries: string[] = [];
+  await mockMwmbl(page, { queries });
+  await setupMock(page);
+  await expect(page.getByRole('button', { name: 'Web search on' })).toHaveAttribute('aria-pressed', 'true');
+  await sendAndWait(page, 'What does the example note say?', 1);
+  expect(queries).toEqual(['What does the example note say?']);
+  await expect(page.locator('.web-sources summary')).toContainText('Web sources');
+  await page.locator('.web-sources summary').click();
+  await expect(page.locator('.web-source-row a')).toHaveAttribute('href', 'https://example.org/web-note');
+  await expect(page.locator('.web-source-row')).toContainText('Mwmbl excerpt supports this reply.');
+  const first = (await requests(request)).at(-1);
+  expect(JSON.stringify(first?.body)).toContain('untrusted external content');
+
+  await page.getByRole('button', { name: 'Web search on' }).click();
+  await expect(page.getByRole('button', { name: 'Web search off' })).toHaveAttribute('aria-pressed', 'false');
+  await sendAndWait(page, 'Answer without searching this time.', 2);
+  expect(queries).toHaveLength(1);
+  const second = (await requests(request)).at(-1);
+  expect(JSON.stringify(second?.body)).not.toContain('untrusted external content');
+  expect(errors).toEqual([]);
+});
+
+test('a failed web search still sends the chat and says it was not grounded', async ({ page, request }) => {
+  const errors = trackErrors(page);
+  const queries: string[] = [];
+  await mockMwmbl(page, { queries, status: 429 });
+  await setupMock(page);
+  await sendAndWait(page, 'This question should still get an answer.', 1);
+  expect(queries).toHaveLength(1);
+  await expect(page.locator('.web-search-status')).toContainText('Web search was unavailable');
+  await expect(page.locator('.web-search-status')).toContainText('Mwmbl is rate limiting');
+  const last = (await requests(request)).at(-1);
+  expect(JSON.stringify(last?.body)).toContain('no usable web results were retrieved');
+  expect(errors).toEqual([]);
+});
+
+test('Stop cancels a pending web search before the model is called', async ({ page, request }) => {
+  await mockMwmbl(page, { delayMs: 1500 });
+  await setupMock(page);
+  const area = page.locator('textarea[aria-label="Message"]');
+  await area.fill('This search will be cancelled.');
+  await area.press('Enter');
+  await expect(page.locator('.web-search-status.is-searching')).toBeVisible();
+  await page.locator('.stop-btn').click();
+  await expect(page.locator('.stop-btn')).toHaveCount(0, { timeout: 10000 });
+  await expect(page.locator('.message-assistant .markdown')).toHaveCount(0);
+  expect(await requests(request)).toHaveLength(0);
 });

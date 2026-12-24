@@ -152,6 +152,11 @@ export function Inspector() {
           </section>
 
           <section className="inspector-section">
+            <h3>Web search</h3>
+            <p className="field-hint">{thread.webSearchEnabled !== false ? 'On for new replies. Folio sends the latest message to Mwmbl and adds its excerpts as untrusted context. Turn Web off in the composer for private chats.' : 'Off for this thread. No message text is sent to Mwmbl. Turn Web on in the composer to ground replies in search results.'}</p>
+          </section>
+
+          <section className="inspector-section">
             <div className="inspector-section-head">
               <div><h3>References</h3><p>Project sources are followed by thread references. Enabled entries are included in that order.</p></div>
               <button type="button" className="btn btn-small" onClick={openNewRef}><Plus size={14} /> Add</button>
@@ -206,6 +211,7 @@ export function Inspector() {
                 <dl className="budget-list">
                   <div><dt>Instructions</dt><dd>{formatCount(estimate.system)}</dd></div>
                   <div><dt>References</dt><dd>{formatCount(estimate.references)}</dd></div>
+                  {estimate.web ? <div><dt>Web excerpts</dt><dd>{formatCount(estimate.web)}</dd></div> : null}
                   <div><dt>Messages</dt><dd>{formatCount(estimate.messages)}</dd></div>
                   <div><dt>Images</dt><dd>{formatCount(estimate.images)}</dd></div>
                   <div><dt>Reserved output</dt><dd>{formatCount(estimate.maxOutput || 0)}</dd></div>

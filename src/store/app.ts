@@ -409,6 +409,7 @@ export interface AppState {
   saveSkillToGitHub: (draft: SkillDraft) => Promise<LoadedSkill>;
   deleteSkillFromGitHub: (skill: Pick<LoadedSkill, 'slug' | 'path' | 'sha'>) => Promise<void>;
   setThreadSkill: (threadId: string, slug: string, active: boolean) => Promise<void>;
+  setThreadWebSearch: (threadId: string, enabled: boolean) => Promise<void>;
   selectWorkspace: (workspaceId: string) => void;
   createWorkspace: (initial?: Partial<Workspace>) => Promise<Workspace>;
   updateWorkspace: (workspaceId: string, patch: Partial<Workspace>) => Promise<void>;
@@ -1242,6 +1243,15 @@ export const useApp = create<AppState>((set, get) => ({
     const next = active ? Array.from(new Set([...current, slug])) : current.filter((item) => item !== slug);
     if (next.length === current.length && next.every((item, index) => item === current[index])) return;
     const threads = get().threads.map((item) => item.id === threadId ? { ...item, skillSlugs: next, updatedAt: Date.now() } : item);
+    set({ threads });
+    const updated = threads.find((item) => item.id === threadId);
+    if (updated && !updated.temporary) await persistNow(() => saveThread(updated));
+  },
+
+  setThreadWebSearch: async (threadId, enabled) => {
+    const thread = get().threads.find((item) => item.id === threadId);
+    if (!thread || (thread.webSearchEnabled !== false) === enabled) return;
+    const threads = get().threads.map((item) => item.id === threadId ? { ...item, webSearchEnabled: enabled, updatedAt: Date.now() } : item);
     set({ threads });
     const updated = threads.find((item) => item.id === threadId);
     if (updated && !updated.temporary) await persistNow(() => saveThread(updated));

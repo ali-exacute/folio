@@ -40,11 +40,18 @@ const threadSchema = z.object({
   activeLeafId: z.string().nullable(), systemPrompt: z.string(), currentModelKey: z.string().nullable(), draft: z.string(),
   generation: z.object({ temperature: z.number(), topP: z.number(), maxTokens: z.number().optional(), reasoningEffort: z.enum(['auto', 'low', 'medium', 'high']), stream: z.boolean() }).passthrough(),
   projectId: z.string().nullable().optional(), temporary: z.boolean().optional(),
+  webSearchEnabled: z.boolean().optional(),
+}).passthrough();
+const webSearchSchema = z.object({
+  status: z.enum(['used', 'empty', 'failed', 'omitted']), query: z.string().max(500), searchedAt: z.number(),
+  sources: z.array(z.object({ title: z.string().max(180), url: z.string().max(2048), snippet: z.string().max(1200), source: z.string().max(80).optional() }).passthrough()).max(5),
+  error: z.string().max(500).optional(),
 }).passthrough();
 const nodeSchema = z.object({
   id: z.string(), threadId: z.string(), parentId: z.string().nullable(), role: z.enum(['user', 'assistant']), text: z.string(),
   reasoning: z.string().optional(), attachments: z.array(z.string()), status: z.enum(['complete', 'streaming', 'error', 'stopped']),
   error: z.string().optional(), createdAt: z.number(), updatedAt: z.number(),
+  webSearch: webSearchSchema.optional(),
 }).passthrough();
 const referenceSchema = z.object({ id: z.string(), threadId: z.string().optional(), projectId: z.string().optional(), title: z.string(), text: z.string(), enabled: z.boolean(), createdAt: z.number(), updatedAt: z.number() }).passthrough();
 const promptSchema = z.object({ id: z.string(), title: z.string(), body: z.string(), createdAt: z.number(), updatedAt: z.number() }).passthrough();

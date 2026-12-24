@@ -42,6 +42,11 @@ try {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || (existsSync(edge) ? edge : undefined);
   browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  await page.route('https://api.mwmbl.org/search**', (route) => route.fulfill({
+    status: 200,
+    headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
+    body: JSON.stringify([{ url: 'https://example.org/web-note', title: [{ value: 'Example web note' }], extract: [{ value: 'Mwmbl excerpt supports this reply.' }], source: 'mwmbl' }]),
+  }));
   const errors = [];
   const wrongOrigin = [];
   page.on('pageerror', (error) => errors.push(error.message));

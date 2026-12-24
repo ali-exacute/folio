@@ -1,4 +1,4 @@
-import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Project, Thread, Workspace } from '../../types';
+import type { GenerationSettings, LoadedSkill, MessageNode, ModelProfile, Project, Thread, WebSearchSnapshot, Workspace } from '../../types';
 import { DEFAULT_WORKSPACE_ID, defaultGeneration } from '../constants';
 import { useApp } from '../../store/app';
 import { getPath, hasStreamingNode } from './tree';
@@ -12,6 +12,7 @@ import { isAbortError } from '../providers/errors';
 import { isSensitiveQueryKey } from '../providers/url';
 import { registerRun, unregisterRun, abortRun, abortThreadRuns } from './runRegistry';
 import { maybeGenerateThreadTitle } from './title';
+import { normalizeWebQuery, searchWeb } from '../websearch/mwmbl';
 
 const capabilityRefreshAttempts = new Set<string>();
 
@@ -24,6 +25,15 @@ function failNode(nodeId: string, message: string): void {
   const state = useApp.getState();
   state.patchNode(nodeId, { status: 'error', error: message });
   void state.saveNodeNow(nodeId);
+}
+
+async function findWebResults(query: string, signal: AbortSignal): Promise<WebSearchSnapshot | null> {
+  try {
+    return await searchWeb(query, signal);
+  } catch (error) {
+    if (signal.aborted) return null;
+    return { status: 'failed', query: normalizeWebQuery(query), searchedAt: Date.now(), sources: [], error: errorText(error) };
+  }
 }
 
 async function ensureProfile(modelKey: string): Promise<ModelProfile | null> {
@@ -259,6 +269,15 @@ export async function sendCompare(threadId: string | null, text: string, attachm
     state = useApp.getState();
   }
   const activeThread = thread;
+  let webSearch: WebSearchSnapshot | undefined;
+  if (activeThread.webSearchEnabled !== false && normalizeWebQuery(text)) {
+    const controller = new AbortController();
+    registerRun('web:' + activeThread.id, activeThread.id, controller);
+    try {
+      webSearch = await findWebResults(text, controller.signal) || undefined;
+    } finally { unregisterRun('web:' + activeThread.id); }
+    if (!webSearch) return false;
+  }
   const now = Date.now();
   const groupId = uid('cmp');
   const userNode: MessageNode = {
@@ -269,6 +288,7 @@ export async function sendCompare(threadId: string | null, text: string, attachm
     id: uid('n'), threadId: activeThread.id, parentId: userNode.id, role: 'assistant', text: '', reasoning: '',
     attachments: [], status: 'streaming', createdAt: now + 1 + index, updatedAt: now + 1 + index,
     model: modelSnapshotFor(item.profile, item.connection), settingsSnapshot: { ...activeThread.generation }, compareGroupId: groupId,
+    ...(webSearch ? { webSearch } : {}),
   }));
   const firstMessage = !Object.values(state.nodes).some((node) => node.threadId === activeThread.id);
   const patch: Partial<Thread> = {
@@ -340,10 +360,31 @@ async function runAssistant(nodeId: string): Promise<void> {
 
   try {
     const path = getPath(initial.nodes, node.parentId);
+    let webSearch = node.webSearch;
+    const queryNode = [...path].reverse().find((item) => item.role === 'user');
+    if (!webSearch && thread.webSearchEnabled !== false && queryNode && normalizeWebQuery(queryNode.text)) {
+      webSearch = await findWebResults(queryNode.text, controller.signal) || undefined;
+      if (!webSearch || controller.signal.aborted) { flush('stopped'); return; }
+      useApp.getState().patchNode(nodeId, { webSearch });
+      await useApp.getState().saveNodeNow(nodeId);
+    }
     const project = projectForThread(thread, runtimeState.projects);
-    const context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
-    const systemPrompt = context.systemPrompt;
     const settings = node.settingsSnapshot || thread.generation;
+    const baseContext = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project });
+    let context = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project, web: webSearch });
+    if (webSearch?.status === 'used') {
+      const attachmentInfo = await attachmentInfoForPath(path, []);
+      const withWeb = estimateContext({ systemPrompt: context.instructions, references: context.references, webPrompt: context.webPrompt, path, profile, settings, attachmentInfo });
+      if (withWeb.known && withWeb.remaining !== undefined && withWeb.remaining < 0) {
+        webSearch = { ...webSearch, status: 'omitted' };
+        const omittedContext = composeThreadContext({ thread, references: runtimeState.references, skills: resolvedSkills.skills, workspace, project, web: webSearch });
+        const omittedEstimate = estimateContext({ systemPrompt: omittedContext.instructions, references: omittedContext.references, webPrompt: omittedContext.webPrompt, path, profile, settings, attachmentInfo });
+        context = omittedEstimate.known && omittedEstimate.remaining !== undefined && omittedEstimate.remaining < 0 ? baseContext : omittedContext;
+        useApp.getState().patchNode(nodeId, { webSearch });
+        await useApp.getState().saveNodeNow(nodeId);
+      }
+    }
+    const systemPrompt = context.systemPrompt;
     let messages: ProviderMessage[];
     try { messages = await buildProviderMessages(path); } catch (error) { flush('error', errorText(error)); return; }
     if (controller.signal.aborted) { flush('stopped'); return; }

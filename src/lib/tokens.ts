@@ -23,6 +23,7 @@ export interface AttachmentInfo {
 export interface ContextEstimate {
   system: number;
   references: number;
+  web: number;
   messages: number;
   images: number;
   total: number;
@@ -36,15 +37,17 @@ export interface ContextEstimate {
 export function estimateContext(args: {
   systemPrompt: string;
   references: Reference[];
+  webPrompt?: string;
   path: MessageNode[];
   profile?: ModelProfile | null;
   settings: GenerationSettings;
   imageDimensions?: Record<string, { width?: number; height?: number }>;
   attachmentInfo?: Record<string, AttachmentInfo>;
 }): ContextEstimate {
-  const { systemPrompt, references, path, profile, settings, imageDimensions = {}, attachmentInfo = {} } = args;
+  const { systemPrompt, references, webPrompt = '', path, profile, settings, imageDimensions = {}, attachmentInfo = {} } = args;
   const system = estimateTokens(systemPrompt);
   const refs = references.filter((r) => r.enabled).reduce((sum, r) => sum + estimateTokens('## Reference: ' + r.title + '\n' + r.text), 0);
+  const web = estimateTokens(webPrompt);
   let messages = 0;
   let images = 0;
   for (const node of path) {
@@ -62,13 +65,13 @@ export function estimateContext(args: {
       }
     }
   }
-  const total = system + refs + messages + images;
+  const total = system + refs + web + messages + images;
   const contextWindow = profile?.contextWindow;
   const maxOutput = settings.maxTokens ?? profile?.maxOutput;
   const known = typeof contextWindow === 'number' && contextWindow > 0;
   const remaining = known ? contextWindow - total - (maxOutput || 0) : undefined;
   return {
-    system, references: refs, messages, images, total, contextWindow, maxOutput,
+    system, references: refs, web, messages, images, total, contextWindow, maxOutput,
     remaining, overBy: known && remaining !== undefined && remaining < 0 ? -remaining : undefined, known,
   };
 }

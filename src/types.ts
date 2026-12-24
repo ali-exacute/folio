@@ -79,6 +79,23 @@ export type NodeStatus = 'complete' | 'streaming' | 'error' | 'stopped';
 export type MessageRole = 'user' | 'assistant';
 export type TitleState = 'heuristic' | 'generating' | 'model' | 'user' | 'failed';
 
+export type WebSearchStatus = 'used' | 'empty' | 'failed' | 'omitted';
+
+export interface WebSource {
+  title: string;
+  url: string;
+  snippet: string;
+  source?: string;
+}
+
+export interface WebSearchSnapshot {
+  status: WebSearchStatus;
+  query: string;
+  searchedAt: number;
+  sources: WebSource[];
+  error?: string;
+}
+
 export interface MessageNode {
   id: string;
   threadId: string;
@@ -96,6 +113,7 @@ export interface MessageNode {
   finishReason?: string;
   compareGroupId?: string;
   settingsSnapshot?: GenerationSettings;
+  webSearch?: WebSearchSnapshot;
 }
 
 export interface Thread {
@@ -117,6 +135,8 @@ export interface Thread {
   projectId?: string | null;
   /** Memory-only: never written to IndexedDB, backups, search, or artifacts. */
   temporary?: boolean;
+  /** Absent means on, so Web works without setup. */
+  webSearchEnabled?: boolean;
 }
 
 export interface Project {
